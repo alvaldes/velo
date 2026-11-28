@@ -1,6 +1,10 @@
 # Changelog
 
 Every release of velo, newest first, generated from its Conventional Commits.
+## [1.4.0] - 2026-11-28
+
+### Features
+- **ui:** Blocks fold by one mechanism, and the saved screens name themselves
 ## [1.3.0] - 2026-11-28
 
 ### Features
