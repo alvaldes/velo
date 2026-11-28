@@ -1,6 +1,10 @@
 # Changelog
 
 Every release of velo, newest first, generated from its Conventional Commits.
+## [1.5.0] - 2026-11-28
+
+### Features
+- **ui:** The footer stands the update notice, and two lists read truthfully
 ## [1.4.0] - 2026-11-28
 
 ### Features
