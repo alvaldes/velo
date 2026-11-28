@@ -50,9 +50,9 @@ in a place whose list carries stations (`Country`, `Tag`, `Search`,
 
 | ID | Specs | What | Commit |
 | --- | --- | --- | --- |
-| T1 | S1 | page the directory until it is empty; append pages into the list; cache only the complete answer | |
-| T2 | S2 | near-you row inside countries; regions block inside the country place; remove `Place::Regions` | |
-| T3 | S3 | `/` filters the focused index | |
+| T1 | S1 | page the directory until it is empty; append pages into the list; cache the answer whole | uncommitted |
+| T2 | S2 | near-you row inside countries; regions block inside the country place; remove `Place::Regions` | uncommitted |
+| T3 | S3 | `/` filters the focused index | uncommitted |
 
 ## Log
 
@@ -63,3 +63,28 @@ dentro de (2. Browse all countries) como el primer elemento y que diga near
 you. - la busqueda "/" dentro de countries debe buscar paises no estaciones.
 es la logica, si la vista es de paises y la lista es de paises pues debe
 buscar eso no algo que no esta en la lista."
+
+**L2** — **T1 closed.** The cut was `loadable_stations`'s `.take(STATION_CAP)`, a 200-row ceiling on the *list*, and the client's one request. Both are gone: `loadable_stations` now only drops the rows that cannot open, and `RadioData::spawn_stations` walks the directory page by page.
+
+- **The walk**: `client::PAGE_LIMIT` (500, was `DEFAULT_LIMIT` 200) rows a request; `offset` advances by **what the directory sent**, never by what survived the filter, so a page of unplayable rows is walked and not re-asked. It ends on an empty page, on a page whose first station repeats the previous page's (a mirror that ignored `offset` would otherwise loop for ever — the guard compares the raw page's first row, before the filter), on `MAX_PAGES` (400), or after one page when the order is `Random`, where an offset over a fresh shuffle repeats rows.
+- **The list grows while the pages land**: `Outcome::StationsPage` per page into the new `RadioView::append_catalog`, `Outcome::StationsDone` ends the wait, `Outcome::StationsFailed` stops the walk with one status line and keeps the rows already listed. The cache (`self.pages`) is written whole on done — and as far as it got on a failed page — so leaving and returning never shows a short list.
+- **Cost, said plainly**: a country with 7 252 stations is ~15 requests at 500 a page. That is the price of "cargar todo", and the waiting fact plus the growing list are what make it visible.
+
+Tests: `every_page_of_a_place_lands_and_only_unplayable_rows_are_dropped` (1 200 stations, the walk asks past the last row to learn it is done), `a_page_of_unplayable_rows_costs_nothing_and_never_repeats`, `a_place_that_comes_back_shows_every_page_without_asking_again`, `a_failed_page_keeps_the_rows_already_listed`, plus the paged fixture (`Canned::paged`, `failing_search_after`). Three older tests pinned the ceiling and the one-request shape; they were re-pinned to the page size and the page count, never weakened.
+
+**L3** — **T2 closed.** The home country left the top for the countries list, and the regions moved into the country place.
+
+- `top_rows` is a section list again: cliamp, `Browse all countries`, the `Use my location` question, the pins, `Stations without a country`, `Browse genres & tags`, then the favourites.
+- `Place::Countries` opens with `<country> (near you)` (`RowKind::NearYou`, fact = the region count once the states index answered). `Place::Regions` and `RowKind::BrowseRegions` are deleted; the regions render inside `Place::Country` for the home country only: `regions` header, the region rows, `stations` header, the stations. Any other country lists stations alone.
+- **Two decisions taken while implementing**: `states_answered` is a flag on the view, because "the index answered with nothing" is not the same fact as "it was never fetched" (the row says `0 regions` only when the empty index really answered); and `open_place` now calls `clamp()`, so entering the country place lands the cursor on its first region instead of on the `regions` header — `back` already did this, `open_place` did not, and the header made it visible. The favourites-only list that opens on the rule is untouched: it is built, not opened.
+
+Tests: the three region tests walk in through `Browse all countries` → `Norway (near you)` → the region; `the_top_never_lists_the_regions_after_the_states_index_lands`, `a_country_that_is_not_the_home_country_lists_stations_only`, `the_country_place_opens_on_its_first_region_not_on_the_regions_header`.
+
+**L4** — **T3 closed.** `/` now filters when the list is an index.
+
+- One guarded arm in the key map: `Place::Countries | Place::Tags` set `typing = true`, exactly what `F` does, so the same filter, the same `  /text` header and the same `esc`/`enter` handling follow. Every other place keeps the search box: `Country`, `Tag`, `Search`, `NoCountry` and the cliamp places still ask the directory for a station name (S9, issue #15), and the `Place::Search` prefill is untouched.
+- The README key table named `/` as "search stations by name"; it now says both truths.
+
+Tests: `slash_in_the_country_index_filters_and_asks_nothing`, `enter_on_a_filtered_country_row_still_opens_that_country`, `slash_in_the_tag_index_filters_and_asks_nothing`, and — the preserved path — `slash_in_a_country_place_still_searches_stations_by_name`.
+
+`./scripts/check.sh` green (fmt, clippy `-D warnings`, full suite: **1 367 tests, 0 failed**).

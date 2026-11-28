@@ -53,3 +53,14 @@ icono adelante que identifique si el elemento esta expandido o calapsado."
 Answers to the three questions asked: scope "País propio + favoritos + pines";
 defaults "`regions` plegado, `stations` expandido"; key "`enter`/`space` sobre el
 header (con ícono)".
+
+**L2** — **T1 and T2 closed.** A block row is the control; the icon is its state.
+
+- **What a block row is**: `▸ <title>` folded, `▾ <title>` expanded, with the block's own row count as the fact through the same `plural` the places use (`220 regions`, `7252 stations`, `3 favourites`, `2 pins`) — a folded block must say what it hides. It is selectable, takes no number (like the cliamp live row), `enter` and `space` toggle it, `f`/`a`/`i` do nothing, and a folded block emits none of its rows so the visible list renumbers without gaps.
+- **The blocks**: the home country's place folds `regions` (folded by default) and `stations` (expanded); the top folds `favourites` behind the dotted rule and holds the pins in a new `pinned` block that exists while there is a pin. The fold memory is the session's, keyed per block and per place (`top|favourites`, `top|pinned`, `country|<code>|regions`, `country|<code>|stations`), never written to disk.
+- **The `Rule` kept every rule it had**: the cursor never rests on it and no key acts there. Only the block row changed side, from "never reached" to "a row like any other".
+- **The bug the tests caught**: the first pass wired the `pinned` block to the favourites key, so toggling one folded the other. `the_favourites_block_folds` pins them apart — each block toggles alone — and it failed exactly there before the key was fixed. Worth keeping in mind: block identity is a string, and two of them read alike.
+
+Tests: `a_block_row_folds_and_unfolds_with_enter_and_space`, the block facts, the no-gap numbering, the fold memory per place, `the_favourites_block_folds`, `the_pinned_block_holds_the_pins_and_folds`, and the two re-pinned header tests (`j_k_g_and_g_never_rest_on_the_rule`, `enter_f_and_a_on_the_rule_change_nothing_and_a_block_row_toggles`).
+
+`./scripts/check.sh` green (fmt, clippy `-D warnings`, full suite: **1 374 tests, 0 failed**).

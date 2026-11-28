@@ -47,9 +47,14 @@ passthrough.
 stations, deduplicated by station URL, written whole and atomically (write +
 rename). Never rewritten after a failed read. `config.toml` is untouched:
 `set_value`/`remove_value` edit it line by line and cannot carry arrays of tables.
-Country is opt-in and read from the **locale alone** — `LC_ALL`, then
-`LC_MESSAGES`, then `LANG` — with no geo-IP and no timezone: a timezone gives a
-city and would need an untested timezone→country table, so it is not consulted.
+Country is opt-in and read from the **timezone first, the locale second** (revised in
+L37): the zone the process would use (`TZ`, else what `/etc/localtime` points at),
+mapped through the OS's own tz database file — `/usr/share/zoneinfo/zone1970.tab`,
+else `zone.tab` — and, when that names no country (`Etc/UTC` in a container), the
+locale — `LC_ALL`, then `LC_MESSAGES`, then `LANG`. No geo-IP, and never a
+zone→country table this crate maintains. Retired from this spec: "read from the
+locale alone" and "no timezone", with their reason (a hand-maintained table), which
+the OS's own file makes unnecessary.
 Stored as `country = "NO"` or `country = "none"`; when nothing yields a country
 there is no "near you" row and nothing else in the feature is gated on it.
 
@@ -909,3 +914,30 @@ plus the shell-level pins `opening_a_channel_from_the_shell_lists_its_songs_and_
 
 Tests RED first: `a_fetch_the_network_owes_keeps_the_sounding_stream` (the fetch half of the decision) and `a_station_start_over_a_sounding_stream_is_a_crossfade_not_a_cut`, `a_stream_that_is_not_sounding_switches_plainly` and `bit_perfect_keeps_the_plain_switch_a_fade_never_touches_its_samples` migrated to `handover_wanted_for_tests(first, waits)`, now pinning the paused and bit-perfect fetch cases too; RED observed as the missing `handover_wanted` (the new arm had no separate failing run of its own). What no machine test can reach is still the handover itself — two streams on one device — so it stays ears-pending: play a channel, pick another channel's row, and hear the old one carry through the fetch instead of cut.
 `./scripts/check.sh` green (fmt, clippy `-D warnings`, full suite).
+
+**L36** — **author report: the state index leaked into the section list.** "estoy en la vista dentro de radio y al parecer contenido de browse all contries se salio de su lugar y esta en esta ventana que aqui no debe estar. esto paso despues de que entrear a browse y se cargara y regresara." Screenshot: `Radio [730 sections]` with `The United States Of America (near you)` followed by hundreds of `… › Alabama`, `… › Addis LA`, `… › Bristol, Tennessee` rows.
+
+- **What it was, and what it was not.** Not a stale-state leak: T6d (`e4a8031`) put the home country's region rows straight into `top_rows`, deliberately, so the top could stay request-free. The directory's `/states/USA/` answer is not 50 states — it is hundreds of entries, city-level included — so the section list became the index, and `header` counted every region as a `section`.
+- **The decision, from the author, verbatim in the choice**: "Sacarlas del top: una sección «regions» como las demás" — the top carries one row, `USA › regions` with its count, that opens the regions the way `Browse all countries` opens the countries.
+- **What it changed**: `Place::Regions { code, name }` and `RowKind::BrowseRegions` are new; `top_rows` emits the one section row only when the index answered and has content; the region rows render only inside `Place::Regions` (`region_rows`), headed `Radio › <country> › regions` and counted as `regions`. T6d's reachability and pinning survive whole: a region row still opens `Place::Country { code, name, state }` and `f` still pins through `Pinned`. T6d's "deliberate trade" (L24) is superseded on the placement only: the index still loads lazily, on the first `Browse all countries`.
+- **Two defects found on the way, fixed with it.** The region rows took their `code` from `own_country` while the label came from `state.country`, so a home that changed after the index landed could reopen a region of the wrong country; the place owns the code now. And `Place::Regions` holds no directory answer, so `refresh` and the search dispatch name it with the places that never search.
+- **Labels**: inside the place the header already names the country, so a row is the region's own name (`Oslo`, `4 stations`) instead of repeating `Norway › Oslo`.
+
+- **The near-you row says how many stations the country holds** (same report, the
+  line below the one above): `The United States Of America (near you)   3 620 stations`,
+  read from the index and empty until `/countries` answers — the top still never waits
+  on the network to name a place or to count it. `country_name` and `country_fact` share
+  the one `country` lookup behind them.
+
+Tests: `entering_the_country_section_fetches_the_home_states_and_only_those` now pins the top as `["Browse all countries", "Norway (near you)", "Norway › regions", "Browse genres & tags"]` and the rows inside the place (`["Oslo", "Vestland"]`) — the reported symptom itself; `a_region_row_opens_that_region` and `f_on_a_region_pins_it_and_the_pin_survives_a_reload` walk in through the section row. `./scripts/check.sh` green (fmt, clippy `-D warnings`, full suite).
+
+**L37** — **author report: `LANG=en_US.UTF-8` in Mexico City said `The United States Of America (near you)`.** "Ademas si estoy en mexico porque poner que US near you y no pone mexico que es donde estoy?" Asked what to do, the author chose **"Detectar también por timezone"**.
+
+- **What it was.** S5 read the country from the locale alone, on purpose: a language preference carries a territory and a timezone does not. But the territory is the language's, not the machine's — `en_US` is an English preference, and on a Mexican Mac it places you in the United States. The answer is stored once (`country = "US"` in `radio.toml`) and never re-asked, so it stays wrong.
+- **Why the old objection no longer holds.** S5 refused the timezone because it "would need a hand-maintained timezone→country table". It does not: the tz database ships `zone.tab`/`zone1970.tab` with the OS (macOS carries `zone.tab`, Linux both), one tab-separated line per zone with its country code. `system()` reads that file; the crate keeps no table, and a zone the file does not name invents nothing.
+- **The order, and why**: the zone answers first — a location beats a language preference — and the locale answers when the zone names no country (`Etc/UTC` in a container, a POSIX rule, an unknown name). A shared zone (`CH,DE,LI Europe/Zurich`) takes its first country, the zone's own.
+- **Shapes `TZ` takes**: a bare name, the POSIX `:` form, or a path — `/etc/localtime` is a symlink into the database (`/var/db/timezone/zoneinfo/America/Mexico_City`), and only what follows `zoneinfo/` is the name.
+- **What stayed pure**: `from_locale`, `zone_name`, `country_of_zone` and `detect_with` take every input as an argument; `system()` is the only function with a filesystem, and `detect` keeps its locale-only contract so `detect_never_touches_a_real_environment` still means something.
+
+Tests RED first (`unresolved imports country_of_zone, detect_with, zone_name`), then: the author's case (`en_US` + `America/Mexico_City` → `MX`), a zone that beats a locale naming another country, `Etc/UTC` and an unknown zone falling back to the locale, no zone, no table, a malformed country field, comments, a line missing its fields, the three `TZ` shapes, the labels that are not zones (`UTC`, `MST7MDT`, `/etc/localtime`), and a shared zone's first country. 34 tests in `radio_country`.
+- **The stored answer is not re-detected**: an install that already answered keeps its `country`, so this fix reaches one by removing that line from `~/.config/velo/radio.toml` (the row asks again) — noted for the author, not changed here.
