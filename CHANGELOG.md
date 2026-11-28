@@ -1,6 +1,10 @@
 # Changelog
 
 Every release of velo, newest first, generated from its Conventional Commits.
+## [1.3.0] - 2026-11-28
+
+### Features
+- **radio:** A place loads every station, its lists fold, and `/` filters where it stands
 ## [1.2.0] - 2026-11-16
 
 ### Features
