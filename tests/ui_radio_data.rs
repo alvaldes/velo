@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use velo::radio::client::{Error, Transport};
+use velo::radio::client::{Error, PAGE_LIMIT, Transport};
 use velo::ui::App;
 use velo::ui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use velo::ui::radio::RadioView;
@@ -30,6 +30,15 @@ struct Canned {
     search: String,
     fail: bool,
     fail_states: bool,
+    /// When set, `/stations/search` answers like a real directory of this
+    /// many stations: the slice the request's `offset` and `limit` name, and
+    /// `[]` past the end. It is what a paging walk has to follow (S1).
+    paged: Option<usize>,
+    /// When set, the `/stations/search` call after this many answers fails:
+    /// the walk stops at a page nobody answered.
+    fail_search_after: Option<usize>,
+    /// How many `/stations/search` calls the transport has answered.
+    search_calls: Mutex<usize>,
 }
 
 impl Canned {
@@ -42,7 +51,27 @@ impl Canned {
             search: String::from("[]"),
             fail: false,
             fail_states: false,
+            paged: None,
+            fail_search_after: None,
+            search_calls: Mutex::new(0),
         }
+    }
+
+    /// A directory of `total` stations that answers by `offset`/`limit`.
+    fn paged(mut self, total: usize) -> Self {
+        self.paged = Some(total);
+        self
+    }
+
+    /// Answers `count` pages of `/stations/search` and fails the one after.
+    fn failing_search_after(mut self, count: usize) -> Self {
+        self.fail_search_after = Some(count);
+        self
+    }
+
+    /// How many `/stations/search` requests reached the transport.
+    fn search_calls(&self) -> usize {
+        *self.search_calls.lock().expect("search count")
     }
 
     fn countries(mut self, body: &str) -> Self {
@@ -97,6 +126,17 @@ impl Transport for Canned {
         } else if url.contains("/tags") {
             Ok(self.tags.clone())
         } else if url.contains("/stations/search") {
+            let mut count = self.search_calls.lock().expect("search count");
+            *count += 1;
+            let answered = *count;
+            if self.fail_search_after == Some(answered - 1) {
+                return Err(Error::Unreachable {
+                    detail: "connection refused".to_owned(),
+                });
+            }
+            if let Some(total) = self.paged {
+                return Ok(paged_stations_json(url, total));
+            }
             Ok(self.search.clone())
         } else {
             Ok(String::from("[]"))
@@ -175,6 +215,28 @@ fn station_json(index: usize, url: &str) -> String {
 /// `https` stream URL.
 fn stations_json(count: usize) -> String {
     let rows: Vec<String> = (0..count)
+        .map(|index| station_json(index, &format!("https://s{index}.example/stream")))
+        .collect();
+    format!("[{}]", rows.join(","))
+}
+
+/// One query parameter of a request URL, as a number.
+fn query_number(url: &str, name: &str) -> Option<usize> {
+    url.split(['?', '&'])
+        .find_map(|pair| pair.strip_prefix(&format!("{name}=")))
+        .and_then(|value| value.parse().ok())
+}
+
+/// The `/stations/search` body a real directory of `total` stations answers:
+/// the slice the request's `offset` and `limit` name, empty past the end.
+fn paged_stations_json(url: &str, total: usize) -> String {
+    let offset = query_number(url, "offset").unwrap_or(0);
+    let limit = query_number(url, "limit").unwrap_or(0);
+    if offset >= total {
+        return String::from("[]");
+    }
+    let end = (offset + limit).min(total);
+    let rows: Vec<String> = (offset..end)
         .map(|index| station_json(index, &format!("https://s{index}.example/stream")))
         .collect();
     format!("[{}]", rows.join(","))
@@ -346,8 +408,12 @@ fn entering_a_place_searches_with_the_country_code() {
         "the place searches with its country code, got: {search}"
     );
     assert!(
-        search.contains("limit=200"),
-        "at most 200 are asked, got: {search}"
+        search.contains("order=votes") && search.contains("reverse=true"),
+        "the directory's votes order is asked, got: {search}"
+    );
+    assert!(
+        search.contains(&format!("limit={PAGE_LIMIT}")),
+        "one page is asked, at the client's page size, got: {search}"
     );
     assert!(
         search.contains("hidebroken=true"),
@@ -432,6 +498,222 @@ fn a_name_search_asks_the_directory_across_every_country() {
     );
 }
 
+// ---- `/` filters the index it stands in (S3) -------------------------------
+
+#[test]
+fn slash_in_the_country_index_filters_and_asks_nothing() {
+    let canned = Arc::new(Canned::new().countries(
+        r#"[{"name":"Norway","iso_3166_1":"NO","stationcount":2},
+            {"name":"Germany","iso_3166_1":"DE","stationcount":40}]"#,
+    ));
+    let mut data = wired(Arc::clone(&canned));
+    let mut view = data.view();
+
+    press(&mut view, KeyCode::Enter); // Browse all countries
+    settle(&mut data, &mut view, &canned, |view, canned| {
+        !view.labels().is_empty() && canned.calls().len() == 1
+    });
+
+    press(&mut view, KeyCode::Char('/'));
+    assert!(
+        !view.naming(),
+        "`/` on the index does not open the search box"
+    );
+    assert!(view.typing(), "`/` opens the filter, the way `F` does");
+    for character in "or".chars() {
+        press(&mut view, KeyCode::Char(character));
+    }
+    assert_eq!(
+        view.labels(),
+        ["Norway"],
+        "the filter narrows the country index, got: {:?}",
+        view.labels()
+    );
+    assert_eq!(
+        canned.calls().len(),
+        1,
+        "the filter asks the directory nothing, got: {:?}",
+        canned.calls()
+    );
+
+    press(&mut view, KeyCode::Esc); // leaves the list as it was
+    assert!(!view.filtering(), "esc clears the filter");
+    assert_eq!(
+        view.labels(),
+        ["Norway", "Germany"],
+        "esc leaves the index as it was, got: {:?}",
+        view.labels()
+    );
+}
+
+#[test]
+fn enter_on_a_filtered_country_row_still_opens_that_country() {
+    let canned = Arc::new(
+        Canned::new()
+            .countries(
+                r#"[{"name":"Norway","iso_3166_1":"NO","stationcount":2},
+                    {"name":"Germany","iso_3166_1":"DE","stationcount":40}]"#,
+            )
+            .search(&stations_json(2))
+            .paged(2),
+    );
+    let mut data = wired(Arc::clone(&canned));
+    let mut view = data.view();
+
+    press(&mut view, KeyCode::Enter); // Browse all countries
+    settle(&mut data, &mut view, &canned, |view, canned| {
+        !view.labels().is_empty() && canned.calls().len() == 1
+    });
+
+    press(&mut view, KeyCode::Char('/'));
+    for character in "or".chars() {
+        press(&mut view, KeyCode::Char(character));
+    }
+    assert_eq!(view.labels(), ["Norway"], "the index is narrowed first");
+    press(&mut view, KeyCode::Enter); // keeps the filter
+    press(&mut view, KeyCode::Enter); // opens the filtered row
+    assert_eq!(
+        view.place(),
+        &velo::ui::radio::Place::Country {
+            code: String::from("NO"),
+            name: String::from("Norway"),
+            state: String::new(),
+        },
+        "the filtered row still opens its country"
+    );
+    settle(&mut data, &mut view, &canned, |_view, canned| {
+        canned
+            .calls()
+            .iter()
+            .any(|url| url.contains("countrycode=NO"))
+    });
+    let calls = canned.calls();
+    let norway = calls
+        .iter()
+        .find(|url| url.contains("countrycode=NO"))
+        .expect("opening the country searches its stations");
+    assert!(
+        norway.contains("offset=0"),
+        "the country's place asks from the first page, got: {norway}"
+    );
+}
+
+#[test]
+fn slash_in_the_tag_index_filters_and_asks_nothing() {
+    let canned = Arc::new(Canned::new().tags(
+        r#"[{"name":"jazz","stationcount":30},
+                    {"name":"lofi","stationcount":5}]"#,
+    ));
+    let mut data = wired(Arc::clone(&canned));
+    let mut view = data.view();
+
+    press(&mut view, KeyCode::Char('j')); // Browse genres & tags
+    press(&mut view, KeyCode::Enter);
+    settle(&mut data, &mut view, &canned, |view, canned| {
+        !view.labels().is_empty() && canned.calls().len() == 1
+    });
+
+    press(&mut view, KeyCode::Char('/'));
+    assert!(
+        !view.naming(),
+        "`/` on the index does not open the search box"
+    );
+    for character in "jaz".chars() {
+        press(&mut view, KeyCode::Char(character));
+    }
+    assert_eq!(
+        view.labels(),
+        ["jazz"],
+        "the filter narrows the tag index, got: {:?}",
+        view.labels()
+    );
+    assert_eq!(
+        canned.calls().len(),
+        1,
+        "the filter asks the directory nothing, got: {:?}",
+        canned.calls()
+    );
+
+    press(&mut view, KeyCode::Enter); // keeps the filter
+    press(&mut view, KeyCode::Enter); // opens the filtered tag
+    settle(&mut data, &mut view, &canned, |_view, canned| {
+        canned.calls().iter().any(|url| url.contains("tag=jazz"))
+    });
+    let calls = canned.calls();
+    let jazz = calls
+        .iter()
+        .find(|url| url.contains("tag=jazz"))
+        .expect("the filtered tag still opens its place");
+    assert!(
+        jazz.contains("tagExact=true") && jazz.contains("offset=0"),
+        "the filtered tag's places asks the tag exactly, got: {jazz}"
+    );
+
+    press(&mut view, KeyCode::Esc); // back to the index, the filter left behind
+    assert!(!view.filtering(), "escaping back clears the filter");
+    assert_eq!(
+        view.labels(),
+        ["jazz", "lofi"],
+        "esc leaves the index as it was, got: {:?}",
+        view.labels()
+    );
+    assert_eq!(canned.calls().len(), 2, "esc never asks the directory");
+}
+
+#[test]
+fn slash_in_a_country_place_still_searches_stations_by_name() {
+    let canned = Arc::new(
+        Canned::new()
+            .countries(r#"[{"name":"Norway","iso_3166_1":"NO","stationcount":2}]"#)
+            .paged(2),
+    );
+    let mut data = wired(Arc::clone(&canned));
+    let mut view = data.view();
+
+    press(&mut view, KeyCode::Enter); // Browse all countries
+    settle(&mut data, &mut view, &canned, |view, canned| {
+        !view.labels().is_empty() && canned.calls().len() == 1
+    });
+    press(&mut view, KeyCode::Enter); // Norway
+    settle(&mut data, &mut view, &canned, |view, _canned| {
+        !view.labels().is_empty()
+    });
+
+    press(&mut view, KeyCode::Char('/'));
+    assert!(
+        view.naming() && !view.filtering(),
+        "in a station place `/` opens the search box, never the filter"
+    );
+    for character in "lofi".chars() {
+        press(&mut view, KeyCode::Char(character));
+    }
+    assert_eq!(
+        view.labels().len(),
+        2,
+        "typing in the search box leaves the loaded stations alone"
+    );
+    press(&mut view, KeyCode::Enter);
+    assert_eq!(
+        view.place(),
+        &velo::ui::radio::Place::Search {
+            name: String::from("lofi")
+        },
+        "enter asks the directory by name"
+    );
+    settle(&mut data, &mut view, &canned, |_view, canned| {
+        canned.calls().iter().any(|url| url.contains("name=lofi"))
+    });
+    let calls = canned.calls();
+    let search = calls
+        .iter()
+        .find(|url| url.contains("name=lofi"))
+        .expect("the typed name is asked of the directory");
+    assert!(
+        search.contains("/stations/search") && !search.contains("countrycode="),
+        "the name is asked of the directory, bound to no country, got: {search}"
+    );
+}
+
 #[test]
 fn ctrl_r_rerequests_only_what_the_current_place_needs() {
     let canned = Arc::new(
@@ -511,7 +793,52 @@ fn a_failing_transport_reports_and_leaves_the_view_usable() {
 }
 
 #[test]
-fn stations_load_capped_at_200_and_non_http_urls_are_dropped() {
+fn every_page_of_a_place_lands_and_only_unplayable_rows_are_dropped() {
+    // 1 200 stations, one page per request: the place holds all of them
+    // (S1, the author's report against the old 200 cut).
+    let canned = Arc::new(
+        Canned::new()
+            .countries(r#"[{"name":"Norway","iso_3166_1":"NO","stationcount":9}]"#)
+            .paged(1_200),
+    );
+    let mut data = wired(Arc::clone(&canned));
+    let mut view = data.view();
+
+    press(&mut view, KeyCode::Enter); // Browse all countries
+    settle(&mut data, &mut view, &canned, |view, _canned| {
+        !view.labels().is_empty()
+    });
+    press(&mut view, KeyCode::Enter); // Norway
+    settle(&mut data, &mut view, &canned, |view, _canned| {
+        view.labels().len() == 1_200
+    });
+
+    assert_eq!(
+        view.labels().len(),
+        1_200,
+        "every station the directory has loads, got: {}",
+        view.labels().len()
+    );
+    let offsets: Vec<_> = canned
+        .calls()
+        .iter()
+        .filter(|url| url.contains("/stations/search"))
+        .filter_map(|url| query_number(url, "offset"))
+        .collect();
+    assert!(
+        offsets.contains(&1_200),
+        "the walk asks past the last row to learn it is done, got: {offsets:?}"
+    );
+    assert!(
+        !data.loading(),
+        "the wait ends with the last page, not before it"
+    );
+}
+
+#[test]
+fn a_page_of_unplayable_rows_costs_nothing_and_never_repeats() {
+    // The old fixture's shape: rows that cannot open are dropped, and the
+    // walk advances by what the directory sent, so it still ends.
     let mut body = stations_json(250);
     body.pop(); // drop the closing bracket
     body.push(',');
@@ -531,15 +858,91 @@ fn stations_load_capped_at_200_and_non_http_urls_are_dropped() {
     });
     press(&mut view, KeyCode::Enter); // Norway
     settle(&mut data, &mut view, &canned, |view, _canned| {
-        view.labels().len() == 200
+        view.labels().len() == 250
     });
 
-    assert_eq!(view.labels().len(), 200, "the cap holds");
+    assert_eq!(view.labels().len(), 250, "no cut: all 250 playable rows");
     assert!(
         !view.labels().iter().any(|label| label.contains("S999")),
         "the non-http station never loads, got: {:?}",
         view.labels().last()
     );
+    assert_eq!(
+        canned.search_calls(),
+        2,
+        "a page that repeats the one before it ends the walk, so a mirror 0 \
+         that ignored offset cannot loop"
+    );
+}
+
+#[test]
+fn a_place_that_comes_back_shows_every_page_without_asking_again() {
+    let canned = Arc::new(
+        Canned::new()
+            .countries(r#"[{"name":"Norway","iso_3166_1":"NO","stationcount":9}]"#)
+            .paged(900),
+    );
+    let mut data = wired(Arc::clone(&canned));
+    let mut view = data.view();
+
+    press(&mut view, KeyCode::Enter); // Browse all countries
+    settle(&mut data, &mut view, &canned, |view, _canned| {
+        !view.labels().is_empty()
+    });
+    press(&mut view, KeyCode::Enter); // Norway
+    settle(&mut data, &mut view, &canned, |view, _canned| {
+        view.labels().len() == 900
+    });
+    let calls = canned.search_calls();
+
+    press(&mut view, KeyCode::Esc); // the country index
+    press(&mut view, KeyCode::Enter); // Norway again
+    for _ in 0..5 {
+        data.poll(&mut view);
+    }
+    assert_eq!(
+        view.labels().len(),
+        900,
+        "the cache holds the whole answer, not one page"
+    );
+    assert_eq!(
+        canned.search_calls(),
+        calls,
+        "a place already loaded asks nothing again"
+    );
+}
+
+#[test]
+fn a_failed_page_keeps_the_rows_already_listed() {
+    let canned = Arc::new(
+        Canned::new()
+            .countries(r#"[{"name":"Norway","iso_3166_1":"NO","stationcount":9}]"#)
+            .paged(2_000)
+            .failing_search_after(2),
+    );
+    let mut data = wired(Arc::clone(&canned));
+    let mut view = data.view();
+
+    press(&mut view, KeyCode::Enter); // Browse all countries
+    settle(&mut data, &mut view, &canned, |view, _canned| {
+        !view.labels().is_empty()
+    });
+    press(&mut view, KeyCode::Enter); // Norway
+    for _ in 0..400 {
+        data.poll(&mut view);
+        if !data.loading() && data.take_message().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert_eq!(
+        view.labels().len(),
+        1_000,
+        "the pages that landed stay listed, got: {}",
+        view.labels().len()
+    );
+    assert!(!data.loading(), "the failure ends the wait too");
 }
 
 // ---- the home country's regions (T6d, S5) ----------------------------------
@@ -585,7 +988,22 @@ fn entering_the_country_section_fetches_the_home_states_and_only_those() {
         canned.calls()
     );
 
+    // Before the index answers, the countries list opens with the home
+    // country as its first row (S2), carrying the code where the name will
+    // land and no region count yet: the view never waits on the network.
     press(&mut view, KeyCode::Enter); // Browse all countries
+    assert_eq!(
+        view.labels(),
+        ["NO (near you)"],
+        "the near-you row is the countries list's first row before anything loads, got: {:?}",
+        view.labels()
+    );
+    let near_you = &view.visible_rows()[0];
+    assert_eq!(
+        (near_you.label.as_str(), near_you.fact.as_str()),
+        ("NO (near you)", ""),
+        "the name and the region count both arrive with the indexes"
+    );
     settle(&mut data, &mut view, &canned, |_view, canned| {
         canned.calls().iter().any(|url| url.contains("/states/"))
     });
@@ -602,17 +1020,46 @@ fn entering_the_country_section_fetches_the_home_states_and_only_those() {
         "the states index is fetched for the home country, got: {calls:?}"
     );
 
-    // Back at the top the regions sit with the places.
+    // Back at the top the section list has neither row: the home country
+    // and its regions live inside `Browse all countries` now (S2).
     press(&mut view, KeyCode::Esc);
-    let labels = view.labels();
-    assert!(
-        labels.contains(&"Norway › Oslo".to_owned())
-            && labels.contains(&"Norway › Vestland".to_owned()),
-        "the home country's regions are rows at the top, got: {labels:?}"
+    assert_eq!(
+        view.labels(),
+        ["Browse all countries", "Browse genres & tags"],
+        "the top carries no near-you row and no region rows, got: {:?}",
+        view.labels()
     );
+
+    // Back inside, the near-you row carries its region count once the
+    // states index answered.
+    press(&mut view, KeyCode::Enter); // Browse all countries (cached)
+    let near_you = view
+        .visible_rows()
+        .into_iter()
+        .find(|row| row.label == "Norway (near you)")
+        .expect("the near-you row");
+    assert_eq!(
+        near_you.fact, "2 regions",
+        "the near-you row says how many regions the country holds"
+    );
+
+    // Entering it opens the country place: the regions above the stations,
+    // each block under its own collapsible block row (S2). `regions` starts
+    // folded, so its rows hide behind the icon; the stations have not been
+    // asked for yet — the blocks stand while their rows stay empty.
+    press(&mut view, KeyCode::Enter); // the cursor rests on the near-you row
+    assert_eq!(
+        view.labels(),
+        ["▸ regions", "▾ stations"],
+        "the country place lists the blocks, regions folded by default, got: {:?}",
+        view.labels()
+    );
+    press(&mut view, KeyCode::Esc); // back to the countries
+    press(&mut view, KeyCode::Esc); // back to the sections
 
     // Another country never asks for its states.
     press(&mut view, KeyCode::Enter); // Browse all countries (cached)
+    press(&mut view, KeyCode::Char('j')); // Norway
     press(&mut view, KeyCode::Char('j')); // Germany
     press(&mut view, KeyCode::Enter);
     settle(&mut data, &mut view, &canned, |view, canned| {
@@ -657,9 +1104,12 @@ fn a_region_row_opens_that_region() {
     settle(&mut data, &mut view, &canned, |_view, canned| {
         canned.calls().iter().any(|url| url.contains("/states/"))
     });
-    press(&mut view, KeyCode::Esc); // top, the regions now show
-    press(&mut view, KeyCode::Char('j')); // past the near-you row
-    press(&mut view, KeyCode::Char('j')); // onto Norway › Oslo
+    press(&mut view, KeyCode::Enter); // the near-you row: into Norway
+    // The country place's opening cursor stands on the list's head; the
+    // regions block folds it away, so `enter` points at the place row and
+    // unfolds the block before `j` walks onto Oslo (S1).
+    press(&mut view, KeyCode::Enter); // unfold `regions`
+    press(&mut view, KeyCode::Char('j')); // onto Oslo
     press(&mut view, KeyCode::Enter);
     settle(&mut data, &mut view, &canned, |view, canned| {
         !view.labels().is_empty()
@@ -707,9 +1157,11 @@ fn f_on_a_region_pins_it_and_the_pin_survives_a_reload() {
     settle(&mut data, &mut view, &canned, |_view, canned| {
         canned.calls().iter().any(|url| url.contains("/states/"))
     });
-    press(&mut view, KeyCode::Esc); // top
-    press(&mut view, KeyCode::Char('j')); // past the near-you row
-    press(&mut view, KeyCode::Char('j')); // onto Norway › Oslo
+    press(&mut view, KeyCode::Enter); // the near-you row: into Norway
+    // The cursor rests on the regions block row; `enter` unfolds the block
+    // and `j` walks onto Oslo (the regions block takes no number, S1).
+    press(&mut view, KeyCode::Enter); // unfold `regions`
+    press(&mut view, KeyCode::Char('j'));
     press(&mut view, KeyCode::Char('f')); // pin the region
     data.poll(&mut view); // the save ask
 
@@ -736,8 +1188,15 @@ fn f_on_a_region_pins_it_and_the_pin_survives_a_reload() {
         labels.contains(&"★ Norway · Oslo".to_owned()),
         "the pinned region survives the reload, got: {labels:?}"
     );
-    press(&mut view, KeyCode::Char('j')); // past the near-you row
-    press(&mut view, KeyCode::Char('j')); // onto ★ Norway · Oslo
+    // One `j` per row above the pin, on the top list itself.
+    let pinned = view
+        .labels()
+        .iter()
+        .position(|label| label == "★ Norway · Oslo")
+        .expect("the pinned region is a row of the top");
+    for _ in 0..pinned {
+        press(&mut view, KeyCode::Char('j'));
+    }
     press(&mut view, KeyCode::Enter);
     settle(&mut data, &mut view, &canned, |_view, canned| {
         canned
@@ -745,10 +1204,13 @@ fn f_on_a_region_pins_it_and_the_pin_survives_a_reload() {
             .iter()
             .any(|url| url.contains("/stations/search"))
     });
+    // The pinning phase walked through the plain Norway place, so the log
+    // opens with its country-level search; the region's own search is the
+    // one carrying `state=`.
     let search = canned
         .calls()
         .iter()
-        .find(|url| url.contains("/stations/search"))
+        .find(|url| url.contains("/stations/search") && url.contains("state=Oslo"))
         .cloned()
         .expect("the pinned region loads its stations");
     assert!(
@@ -812,6 +1274,87 @@ fn with_no_home_country_no_states_are_ever_requested() {
 }
 
 #[test]
+fn the_top_never_lists_the_regions_after_the_states_index_lands() {
+    let dir = TempDir::new("top-regions");
+    let canned = Arc::new(region_canned());
+    let mut data = wired_with_country(Arc::clone(&canned), &dir, "NO");
+    let mut view = data.view();
+
+    press(&mut view, KeyCode::Enter); // Browse all countries: index + states
+    settle(&mut data, &mut view, &canned, |_view, canned| {
+        canned.calls().iter().any(|url| url.contains("/states/"))
+    });
+    press(&mut view, KeyCode::Esc); // the top, both indexes answered
+
+    let labels = view.labels();
+    assert!(
+        labels
+            .iter()
+            .all(|label| !label.contains("region") && !label.contains("(near you)")),
+        "the regions and the near-you row stay inside the countries list \
+         once their index lands, got: {labels:?}"
+    );
+    assert!(
+        labels.contains(&"Browse all countries".to_owned())
+            && labels.contains(&"Browse genres & tags".to_owned()),
+        "the sections themselves are untouched, got: {labels:?}"
+    );
+}
+
+#[test]
+fn the_country_place_opens_on_the_regions_block_row() {
+    let dir = TempDir::new("region-cursor");
+    let canned = Arc::new(region_canned());
+    let mut data = wired_with_country(Arc::clone(&canned), &dir, "NO");
+    let mut view = data.view();
+
+    press(&mut view, KeyCode::Enter); // Browse all countries
+    settle(&mut data, &mut view, &canned, |_view, canned| {
+        canned.calls().iter().any(|url| url.contains("/states/"))
+    });
+    press(&mut view, KeyCode::Enter); // Norway (near you), the first row
+
+    // Since S1 a block row is a control: the cursor rests on it, and the
+    // first station is reachable without walking the regions (S2).
+    assert_eq!(
+        view.labels()[view.cursor()],
+        "▸ regions",
+        "the cursor rests on the block row the place opens on, got: {:?}",
+        view.labels()[view.cursor()]
+    );
+}
+
+#[test]
+fn a_country_that_is_not_the_home_country_lists_stations_only() {
+    let dir = TempDir::new("other-country");
+    let canned = Arc::new(region_canned());
+    let mut data = wired_with_country(Arc::clone(&canned), &dir, "NO");
+    let mut view = data.view();
+
+    press(&mut view, KeyCode::Enter); // Browse all countries: index + states
+    settle(&mut data, &mut view, &canned, |_view, canned| {
+        canned.calls().iter().any(|url| url.contains("/states/"))
+    });
+    press(&mut view, KeyCode::Char('j')); // Norway
+    press(&mut view, KeyCode::Char('j')); // Germany
+    press(&mut view, KeyCode::Enter);
+    settle(&mut data, &mut view, &canned, |view, canned| {
+        !view.labels().is_empty()
+            && canned
+                .calls()
+                .iter()
+                .any(|url| url.contains("/stations/search"))
+    });
+
+    assert_eq!(
+        view.labels(),
+        ["S0 [128k] · NO"],
+        "a country that is not the home country lists its stations alone, got: {:?}",
+        view.labels()
+    );
+}
+
+#[test]
 fn a_failing_states_request_reports_once_and_leaves_the_countries_usable() {
     let dir = TempDir::new("states-fail");
     let canned = Arc::new(
@@ -838,7 +1381,7 @@ fn a_failing_states_request_reports_once_and_leaves_the_countries_usable() {
 
     assert_eq!(
         view.labels(),
-        ["Norway"],
+        ["Norway (near you)", "Norway"],
         "the country list is still usable, got: {:?}",
         view.labels()
     );
@@ -970,12 +1513,15 @@ fn coming_back_to_a_loaded_place_shows_the_cache_without_a_request() {
     }
 
     // Back into Norway: the cache answers again, and no second request is
-    // made for a place already loaded this session.
+    // made for a place already loaded this session. The fixed 2-station
+    // body costs two calls in the first visit: the walk asks past its end
+    // and the duplicate-first guard ends it there — the count of 2 is the
+    // first visit's, and the return adds none.
     press(&mut view, KeyCode::Enter); // Browse all countries (cached)
     press(&mut view, KeyCode::Enter); // Norway
     settle(&mut data, &mut view, &canned, |view, canned| {
         view.labels() == ["S0 [128k] · NO".to_owned(), "S1 [128k] · NO".to_owned()]
-            && canned.calls().len() == 2
+            && canned.search_calls() == 2
     });
     assert_eq!(
         canned
@@ -983,8 +1529,9 @@ fn coming_back_to_a_loaded_place_shows_the_cache_without_a_request() {
             .iter()
             .filter(|url| url.contains("/stations/search"))
             .count(),
-        1,
-        "coming back re-uses the cached answer, got: {:?}",
+        2,
+        "coming back re-uses the cached answer — the first visit's two calls \
+         and no more, got: {:?}",
         canned.calls()
     );
 }
@@ -1101,13 +1648,17 @@ fn ctrl_r_shows_the_waiting_fact_again_and_the_answer_clears_it() {
     );
 
     gate.open();
+    // The fixed 1-station body costs two calls per load: the walk asks
+    // past its end and the duplicate-first guard ends it there. First
+    // visit plus refresh: four calls, and no more — a third load would
+    // make it six.
     settle(&mut data, &mut view, &canned, |_view, canned| {
         canned
             .calls()
             .iter()
             .filter(|url| url.contains("/stations/search"))
             .count()
-            == 2
+            == 4
     });
     assert_eq!(
         view.pending_place(),
@@ -1312,9 +1863,12 @@ fn enter_answers_the_country_question_too() {
     press(&mut view, KeyCode::Char('j')); // onto the question
     press(&mut view, KeyCode::Enter);
     data.poll(&mut view);
-    assert!(
-        view.labels().contains(&"NO (near you)".to_owned()),
-        "enter answers yes, got: {:?}",
+    press(&mut view, KeyCode::Char('g')); // back to the first row
+    press(&mut view, KeyCode::Enter); // into the countries
+    assert_eq!(
+        view.labels().first().map(String::as_str),
+        Some("NO (near you)"),
+        "enter answers yes, and the near-you row is the countries list's first row (S2), got: {:?}",
         view.labels()
     );
     let saved = std::fs::read_to_string(dir.radio_toml()).expect("the answer is saved");
@@ -1345,9 +1899,12 @@ fn y_answers_the_country_question_and_n_declines_it() {
     press(&mut view, KeyCode::Char('j')); // onto the question
     press(&mut view, KeyCode::Char('y'));
     data.poll(&mut view);
-    assert!(
-        view.labels().contains(&"NO (near you)".to_owned()),
-        "answering yes turns the row into the near-you row, got: {:?}",
+    press(&mut view, KeyCode::Char('g')); // back to the first row
+    press(&mut view, KeyCode::Enter); // into the countries
+    assert_eq!(
+        view.labels().first().map(String::as_str),
+        Some("NO (near you)"),
+        "answering yes makes the near-you row the countries list's first row (S2), got: {:?}",
         view.labels()
     );
     let saved = std::fs::read_to_string(dir.radio_toml()).expect("the answer is saved");
@@ -1396,15 +1953,17 @@ fn an_answered_or_undetectable_country_shows_no_question() {
         Some(String::from("NO")),
     )
     .with_cliamp(false);
-    let view = data.view();
-    assert!(
-        view.labels().contains(&"NO (near you)".to_owned()),
-        "the stored country is the near-you row, got: {:?}",
-        view.labels()
-    );
+    let mut view = data.view();
     assert!(
         !view.labels().contains(&"Use my location".to_owned()),
         "an answered country asks nothing"
+    );
+    press(&mut view, KeyCode::Enter); // into the countries
+    assert_eq!(
+        view.labels(),
+        ["NO (near you)"],
+        "the stored country is the countries list's first row (S2), got: {:?}",
+        view.labels()
     );
 
     // Declined: no row at all.

@@ -34,8 +34,11 @@ pub const DEFAULT_HOST: &str = crate::config::DEFAULT_RADIO_HOST;
 /// The required `User-Agent`: the API rejects requests without one.
 pub const USER_AGENT: &str = concat!("velo/", env!("CARGO_PKG_VERSION"));
 
-/// The default and maximum number of stations one search loads.
-pub const DEFAULT_LIMIT: u32 = 200;
+/// How many stations one request asks for. It is a page, not a ceiling: the
+/// loader follows the directory's `offset` until it stops answering (S1), so
+/// a place ends up holding every station the directory lists for it. `500`
+/// keeps the round trips few without asking one mirror for a megabyte.
+pub const PAGE_LIMIT: u32 = 500;
 
 /// Everything the directory client fails with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +177,7 @@ impl Order {
     }
 }
 
-/// One station search. `Default` is the plain first page: the 200 most
+/// One station search. `Default` is the plain first page: the 500 most
 /// voted non-broken stations, no filters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StationSearch {
@@ -191,8 +194,9 @@ pub struct StationSearch {
     pub order: Order,
     /// The first result to return, for paging.
     pub offset: u32,
-    /// How many results to return; the API never loads more than
-    /// [`DEFAULT_LIMIT`] per place.
+    /// How many results to return: one page, up to [`PAGE_LIMIT`]. A mirror
+    /// that answers fewer is not the end — the loader keeps asking until a
+    /// page comes back empty.
     pub limit: u32,
 }
 
@@ -205,7 +209,7 @@ impl Default for StationSearch {
             state: None,
             order: Order::default(),
             offset: 0,
-            limit: DEFAULT_LIMIT,
+            limit: PAGE_LIMIT,
         }
     }
 }

@@ -10,7 +10,9 @@
 
 use std::cell::RefCell;
 
-use velo::radio::client::{self, Client, Error, HttpTransport, Order, StationSearch, Transport};
+use velo::radio::client::{
+    self, Client, Error, HttpTransport, Order, PAGE_LIMIT, StationSearch, Transport,
+};
 use velo::radio::directory::{
     is_playable_codec, is_playable_station, loadable_stations, refusal, refusal_for,
     refusal_tag_for,
@@ -137,7 +139,7 @@ fn default_search_query_is_pinned() {
     assert_eq!(
         client.transport.last_url(),
         format!(
-            "{BASE}/stations/search?limit=200&offset=0&order=votes&reverse=true&hidebroken=true"
+            "{BASE}/stations/search?limit={PAGE_LIMIT}&offset=0&order=votes&reverse=true&hidebroken=true"
         )
     );
 }
@@ -161,10 +163,12 @@ fn every_order_reverses_except_name_and_random() {
         let _ = client.search_stations(&search);
         let expected = if reverse {
             format!(
-                "{BASE}/stations/search?limit=200&offset=0&order={param}&reverse=true&hidebroken=true"
+                "{BASE}/stations/search?limit={PAGE_LIMIT}&offset=0&order={param}&reverse=true&hidebroken=true"
             )
         } else {
-            format!("{BASE}/stations/search?limit=200&offset=0&order={param}&hidebroken=true")
+            format!(
+                "{BASE}/stations/search?limit={PAGE_LIMIT}&offset=0&order={param}&hidebroken=true"
+            )
         };
         assert_eq!(client.transport.last_url(), expected, "order {param}");
     }
@@ -185,7 +189,7 @@ fn filters_carry_the_exact_flags() {
     assert_eq!(
         client.transport.last_url(),
         format!(
-            "{BASE}/stations/search?limit=200&offset=0&order=votes&reverse=true&hidebroken=true\
+            "{BASE}/stations/search?limit={PAGE_LIMIT}&offset=0&order=votes&reverse=true&hidebroken=true\
 &name=georgia&tag=jazz&tagExact=true&countrycode=NO&state=oslo&stateExact=true"
         )
     );
@@ -275,7 +279,7 @@ fn a_configured_host_is_what_every_request_goes_to() {
         client.transport.last_url(),
         format!(
             "https://{CONFIGURED_HOST}/json/stations/search\
-?limit=200&offset=0&order=votes&reverse=true&hidebroken=true"
+?limit={PAGE_LIMIT}&offset=0&order=votes&reverse=true&hidebroken=true"
         )
     );
 
@@ -509,7 +513,9 @@ fn a_non_http_scheme_is_skipped() {
 }
 
 #[test]
-fn at_most_two_hundred_stations_load() {
+fn every_station_the_directory_lists_loads() {
+    // S1: the 200-row cut is gone. A page longer than the old ceiling keeps
+    // every row that can open, in the directory's own order.
     let stations: Vec<String> = (0..201)
         .map(|index| {
             station_json(
@@ -525,9 +531,9 @@ fn at_most_two_hundred_stations_load() {
         .expect("parse");
     assert_eq!(parsed.len(), 201);
     let loadable = loadable_stations(parsed);
-    assert_eq!(loadable.len(), 200);
+    assert_eq!(loadable.len(), 201, "no ceiling on what loads");
     assert_eq!(loadable[0].name, "Station 0");
-    assert_eq!(loadable[199].name, "Station 199");
+    assert_eq!(loadable[200].name, "Station 200");
 }
 
 // --- The codec filter answers from symphonia, not a hardcoded list --------

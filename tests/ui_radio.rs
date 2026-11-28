@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use velo::audio::output::Entry;
-use velo::radio::client::{Country, HttpTransport, Order, Station, Tag};
+use velo::radio::client::{Country, HttpTransport, Order, State, Station, Tag};
 use velo::radio::store::{self, Favorite, Pinned, RadioStore};
 use velo::ui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use velo::ui::radio::{Place, RadioOutcome, RadioView, RowKind};
@@ -133,15 +133,16 @@ fn the_sections_appear_in_order_only_when_they_have_content() {
         view.labels(),
         [
             "Browse all countries",
-            "Norway (near you)",
+            "▾ pinned",
             "★ Germany",
             "Stations without a country",
             "Browse genres & tags",
             "", // the dotted rule that closes the sections above
-            "favourites",
+            "▾ favourites",
             "★ Jazz One [MP3] · NO",
         ],
-        "the sections come first and the favourites close the list (S5, #22), got: {:?}",
+        "the sections come first, the pinned block holds the pins, and the \
+         collapsible favourites close the list (S5, #22, S2), got: {:?}",
         view.labels()
     );
 
@@ -155,17 +156,18 @@ fn the_sections_appear_in_order_only_when_they_have_content() {
     );
 }
 
-/// The cursor wraps at both ends (issue #36), and the wrap skips the rule
-/// and the header: `j` on the last row lands on the first row a person can
-/// act on, `k` on the first on the last.
+/// The cursor wraps at both ends (issue #36), and the wrap skips the rule:
+/// `j` on the last row lands on the first row a person can act on, `k` on
+/// the first on the last. The block rows are controls: the cursor may rest
+/// on them.
 #[test]
-fn the_cursor_wraps_at_both_ends_skipping_the_rule_and_the_header() {
+fn the_cursor_wraps_at_both_ends_skipping_the_rule() {
     let mut view = view();
     let last = view.labels().len() - 1;
     assert_eq!(
         view.labels()[last],
         "★ Jazz One [MP3] · NO",
-        "the last row is the favourite below the rule and the header"
+        "the last row is the favourite below the rule and the block"
     );
     let mut steps = 0;
     while view.cursor() != last {
@@ -181,13 +183,13 @@ fn the_cursor_wraps_at_both_ends_skipping_the_rule_and_the_header() {
     assert_eq!(
         view.cursor(),
         0,
-        "j wraps from the last row to the first, past the rule and the header"
+        "j wraps from the last row to the first, past the rule"
     );
     press(&mut view, KeyCode::Char('k'));
     assert_eq!(
         view.cursor(),
         last,
-        "k wraps from the first row to the last, past the rule and the header"
+        "k wraps from the first row to the last, past the rule"
     );
 
     press(&mut view, KeyCode::Char('g'));
@@ -202,6 +204,7 @@ fn the_cursor_wraps_at_both_ends_skipping_the_rule_and_the_header() {
 fn a_places_station_list_wraps_at_both_ends() {
     let mut view = view();
     press(&mut view, KeyCode::Enter); // Browse all countries
+    press(&mut view, KeyCode::Char('j')); // past the near-you row: Norway
     press(&mut view, KeyCode::Char('j')); // onto Germany
     press(&mut view, KeyCode::Enter);
     let germany = Place::Country {
@@ -254,8 +257,8 @@ fn favourites_sit_below_the_sections_behind_a_rule_and_a_header() {
         .expect("the dotted rule is listed");
     let header = labels
         .iter()
-        .position(|label| label == "favourites")
-        .expect("the favourites header is listed");
+        .position(|label| label == "▾ favourites")
+        .expect("the favourites block row is listed");
     let first_favorite = labels
         .iter()
         .position(|label| is_favorite_station_label(label))
@@ -263,12 +266,12 @@ fn favourites_sit_below_the_sections_behind_a_rule_and_a_header() {
     assert_eq!(
         rule + 1,
         header,
-        "the rule closes the sections right above the header, got: {labels:?}"
+        "the rule closes the sections right above the block, got: {labels:?}"
     );
     assert_eq!(
         header + 1,
         first_favorite,
-        "the favourites start right under their header, got: {labels:?}"
+        "the favourites start right under their block row, got: {labels:?}"
     );
     assert!(
         labels[..rule]
@@ -280,12 +283,12 @@ fn favourites_sit_below_the_sections_behind_a_rule_and_a_header() {
         labels[first_favorite..]
             .iter()
             .all(|label| is_favorite_station_label(label)),
-        "only favourites stand under the header, got: {labels:?}"
+        "only favourites stand under the block, got: {labels:?}"
     );
 }
 
 #[test]
-fn with_no_favourites_there_is_no_rule_and_no_header() {
+fn with_no_favourites_there_is_no_rule_and_no_block() {
     let mut store = RadioStore::default();
     store.pinned.push(Pinned {
         code: "DE".to_owned(),
@@ -297,14 +300,19 @@ fn with_no_favourites_there_is_no_rule_and_no_header() {
     view.set_cliamp_enabled(false);
     assert_eq!(
         view.labels(),
-        ["Browse all countries", "★ Germany", "Browse genres & tags"],
+        [
+            "Browse all countries",
+            "▾ pinned",
+            "★ Germany",
+            "Browse genres & tags"
+        ],
         "an empty section is not drawn — the favourites' neither, got: {:?}",
         view.labels()
     );
 }
 
 #[test]
-fn j_k_g_and_g_never_rest_on_the_rule_or_the_header() {
+fn j_k_g_and_g_never_rest_on_the_rule() {
     let mut view = view();
     // Down from the last normal row lands on the first favourite, never on
     // the rule between them.
@@ -315,12 +323,20 @@ fn j_k_g_and_g_never_rest_on_the_rule_or_the_header() {
     press(&mut view, KeyCode::Char('j'));
     assert_eq!(
         view.labels()[view.cursor()],
+        "▾ favourites",
+        "j from the sections skips the rule onto the block row"
+    );
+    press(&mut view, KeyCode::Char('j'));
+    assert_eq!(
+        view.labels()[view.cursor()],
         "★ Jazz One [MP3] · NO",
-        "j skips the rule and the header"
+        "j steps over the rule onto the favourite"
     );
 
     // Walking the list in both directions rests only on rows a person can
-    // act on, and wraps past the ends (issue #36).
+    // act on, and wraps past the ends (issue #36). The block rows are
+    // controls: the cursor may rest on them; the rule is the one row it
+    // must never stand on.
     press(&mut view, KeyCode::Char('G'));
     assert_eq!(view.labels()[view.cursor()], "★ Jazz One [MP3] · NO");
     let mut steps = 0;
@@ -333,7 +349,7 @@ fn j_k_g_and_g_never_rest_on_the_rule_or_the_header() {
         );
         assert!(
             view.selection().is_some(),
-            "k never rests on the rule or the header, at {:?}",
+            "k never rests on the rule, at {:?}",
             view.labels()[view.cursor()]
         );
     }
@@ -356,14 +372,14 @@ fn j_k_g_and_g_never_rest_on_the_rule_or_the_header() {
         press(&mut view, KeyCode::Char('j'));
         assert!(
             view.selection().is_some(),
-            "j never rests on the rule or the header, at {:?}",
+            "j never rests on the rule, at {:?}",
             view.labels()[view.cursor()]
         );
     }
 }
 
 #[test]
-fn enter_f_and_a_on_the_rule_or_the_header_change_nothing() {
+fn enter_f_and_a_on_the_rule_change_nothing_and_a_block_row_toggles() {
     // A store with only favourites: the list opens on the rule — the one
     // place the cursor can start on, since there is no row above it.
     let mut store = RadioStore::default();
@@ -377,7 +393,7 @@ fn enter_f_and_a_on_the_rule_or_the_header_change_nothing() {
     rule_view.set_cliamp_enabled(false);
     assert_eq!(
         rule_view.labels(),
-        ["", "favourites", "★ Jazz One [MP3] · NO"],
+        ["", "▾ favourites", "★ Jazz One [MP3] · NO"],
         "got: {:?}",
         rule_view.labels()
     );
@@ -404,46 +420,372 @@ fn enter_f_and_a_on_the_rule_or_the_header_change_nothing() {
         "the store keeps its favourite"
     );
     press(&mut rule_view, KeyCode::Char('j'));
+    press(&mut rule_view, KeyCode::Char('j'));
     assert_eq!(
         rule_view.labels()[rule_view.cursor()],
         "★ Jazz One [MP3] · NO",
-        "j skips the header too"
+        "j from the rule crosses the block row onto the favourite"
     );
 
-    // The header: a filter only the header matches leaves the cursor on it.
+    // A block row is a control: the cursor rests on it, enter and space
+    // toggle it, and f, a and i mark nothing.
+    let mut block_view = view();
+    press(&mut block_view, KeyCode::Char('j')); // onto the pinned block
+    assert_eq!(
+        block_view.labels()[block_view.cursor()],
+        "▾ pinned",
+        "the cursor rests on the block row"
+    );
+    assert!(
+        block_view.selection().is_some(),
+        "a block row is rest-able and actable"
+    );
+    press(&mut block_view, KeyCode::Enter);
+    assert_eq!(block_view.labels()[1], "▸ pinned", "enter folds the block");
+    press(&mut block_view, KeyCode::Char(' '));
+    assert_eq!(block_view.labels()[1], "▾ pinned", "space unfolds it again");
+    press(&mut block_view, KeyCode::Char('f'));
+    assert!(
+        block_view.store().is_pinned("DE", ""),
+        "f on the block row pins nothing"
+    );
+    assert_eq!(
+        press(&mut block_view, KeyCode::Char('a')),
+        RadioOutcome::Handled,
+        "a on the block row queues nothing"
+    );
+
+    // A filter only the block row matches leaves the cursor on it, and
+    // enter still toggles it there.
     let mut filtered = view();
     press(&mut filtered, KeyCode::Char('F'));
-    for character in "fav".chars() {
+    for character in "pinned".chars() {
         press(&mut filtered, KeyCode::Char(character));
     }
     press(&mut filtered, KeyCode::Enter); // keeps the filter
     assert_eq!(
         filtered.labels(),
-        ["favourites"],
-        "only the header survives this filter, got: {:?}",
+        ["▾ pinned"],
+        "only the block row survives this filter, got: {:?}",
         filtered.labels()
-    );
-    assert_eq!(
-        filtered.selection(),
-        None,
-        "the cursor stands on the header: no row to act on"
     );
     assert_eq!(
         press(&mut filtered, KeyCode::Enter),
         RadioOutcome::Handled,
-        "enter on the header opens nothing"
+        "enter on the block row toggles the block"
     );
     assert_eq!(
-        press(&mut filtered, KeyCode::Char('a')),
-        RadioOutcome::Handled,
-        "a on the header queues nothing"
+        filtered.labels(),
+        ["▸ pinned"],
+        "the block folded through the filter, got: {:?}",
+        filtered.labels()
     );
-    press(&mut filtered, KeyCode::Char('f'));
+}
+
+// ---- the collapsible blocks (radio-folds T1, T2, S1–S3) ---------------------
+
+/// Two regions of the home country, as `/states/<home>/` answers them.
+fn home_states() -> Vec<State> {
+    vec![
+        State {
+            name: String::from("Oslo"),
+            country: String::from("Norway"),
+            stationcount: 4,
+        },
+        State {
+            name: String::from("Vestland"),
+            country: String::from("Norway"),
+            stationcount: 2,
+        },
+    ]
+}
+
+/// The home country's own place, with two regions and the fixture's two
+/// loaded stations: the view every fold test stands on.
+fn home_view() -> RadioView {
+    let mut view = RadioView::new(
+        RadioStore::default(),
+        vec![Country {
+            name: String::from("Norway"),
+            iso_3166_1: String::from("NO"),
+            stationcount: 12,
+        }],
+        Vec::new(),
+        Some(String::from("NO")),
+    );
+    view.set_states(home_states());
+    view.open_place(norway());
+    view.set_catalog(norway(), catalog());
+    view
+}
+
+#[test]
+fn regions_start_folded_and_stations_expanded() {
+    let view = home_view();
+    let rows = view.visible_rows();
     assert!(
-        filtered.store().is_favorite("https://jazz.example/stream"),
-        "f on the header marks nothing"
+        matches!(rows[0].kind, RowKind::Block { folded: true, .. }),
+        "regions starts folded (S2), got: {:?}",
+        rows[0]
     );
-    assert_eq!(filtered.labels(), ["favourites"], "the list is unchanged");
+    assert!(
+        matches!(rows[1].kind, RowKind::Block { folded: false, .. }),
+        "stations starts expanded (S2), got: {:?}",
+        rows[1]
+    );
+    // The first station is reachable without walking the regions.
+    assert_eq!(
+        rows[2].label, "Nova [128k] · NO",
+        "the catalog stands right under the stations block"
+    );
+}
+
+#[test]
+fn a_block_folds_and_unfolds_with_enter_and_space() {
+    let mut view = home_view();
+    assert_eq!(
+        view.labels(),
+        [
+            "▸ regions",
+            "▾ stations",
+            "Nova [128k] · NO",
+            "✗ Hls One [96k] · NO",
+        ],
+        "the icon first, then a space, then the title (S1), got: {:?}",
+        view.labels()
+    );
+
+    // `enter` on the block row unfolds and folds back (S1).
+    press(&mut view, KeyCode::Enter);
+    assert_eq!(
+        view.labels(),
+        [
+            "▾ regions",
+            "Oslo",
+            "Vestland",
+            "▾ stations",
+            "Nova [128k] · NO",
+            "✗ Hls One [96k] · NO",
+        ],
+        "enter unfolds the block, got: {:?}",
+        view.labels()
+    );
+    press(&mut view, KeyCode::Enter);
+    assert_eq!(
+        view.labels(),
+        [
+            "▸ regions",
+            "▾ stations",
+            "Nova [128k] · NO",
+            "✗ Hls One [96k] · NO",
+        ],
+        "enter folds it again, got: {:?}",
+        view.labels()
+    );
+
+    // `space` toggles too.
+    press(&mut view, KeyCode::Char(' '));
+    assert_eq!(view.labels()[0], "▾ regions", "space unfolds the block");
+    press(&mut view, KeyCode::Char(' '));
+    assert_eq!(view.labels()[0], "▸ regions", "space folds it again");
+}
+
+#[test]
+fn a_block_row_carries_the_count_of_what_it_holds_and_takes_no_number() {
+    let view = home_view();
+    let rows = view.visible_rows();
+    assert_eq!(
+        (rows[0].label.as_str(), rows[0].fact.as_str()),
+        ("▸ regions", "2 regions"),
+        "a folded block says what it hides, in the block's own wording (S1)"
+    );
+    assert_eq!(
+        (rows[1].label.as_str(), rows[1].fact.as_str()),
+        ("▾ stations", "2 stations"),
+        "an expanded block carries its count the same way"
+    );
+
+    // The blocks take no number (like the cliamp live row), and the visible
+    // rows keep one running numbering with no gap (S1).
+    let mut view = home_view();
+    press(&mut view, KeyCode::Enter); // unfold regions
+    let unfolded = screen(&view);
+    assert!(
+        unfolded.contains("1. Oslo")
+            && unfolded.contains("2. Vestland")
+            && unfolded.contains("3. Nova")
+            && unfolded.contains("4. ✗ Hls One"),
+        "the visible rows number straight through, got:\n{unfolded}"
+    );
+
+    // Folding renumbers what is left, again with no gap.
+    press(&mut view, KeyCode::Enter); // fold regions again
+    let folded = screen(&view);
+    assert!(
+        folded.contains("1. Nova") && folded.contains("2. ✗ Hls One"),
+        "folding renumbers the leftover rows without a gap, got:\n{folded}"
+    );
+}
+
+#[test]
+fn the_fold_is_remembered_for_the_session_per_place() {
+    let mut view = home_view();
+    press(&mut view, KeyCode::Enter); // unfold Norway's regions
+
+    // Leave the place and come back: the fold stands as the session made it.
+    view.back();
+    assert_eq!(view.place(), &Place::Top, "one level back");
+    view.open_place(norway());
+    assert_eq!(
+        view.labels()[0],
+        "▾ regions",
+        "the fold is remembered for the place, and for the session"
+    );
+    assert_eq!(
+        view.labels()[1],
+        "Oslo",
+        "the rows stay visible under the remembered fold"
+    );
+
+    // A place that never had a fold stands on its own: Germany's place has
+    // no block row of Norway's, and the visit changes nothing of Norway's.
+    view.open_place(Place::Country {
+        code: String::from("DE"),
+        name: String::from("Germany"),
+        state: String::new(),
+    });
+    let labels = view.labels();
+    assert!(
+        labels
+            .iter()
+            .all(|label| !label.contains('▸') && !label.contains('▾')),
+        "another country's place has no block row to see, got: {labels:?}"
+    );
+    view.open_place(norway());
+    assert_eq!(
+        view.labels()[0],
+        "▾ regions",
+        "folding elsewhere never touched Norway's fold"
+    );
+}
+
+#[test]
+fn the_pinned_block_holds_the_pins_and_folds() {
+    let mut view = view();
+    let rows = view.visible_rows();
+    let pinned = rows
+        .iter()
+        .position(|row| row.label == "▾ pinned")
+        .expect("the pinned block stands where the loose rows were");
+    assert_eq!(
+        rows[pinned].fact, "1 pin",
+        "the block's own wording counts (S1)"
+    );
+    assert_eq!(
+        rows[pinned + 1].label,
+        "★ Germany",
+        "the pinned rows stand under the block, no longer loose rows (S2)"
+    );
+
+    // Folding hides the pins; the rows that stay keep their numbering.
+    press(&mut view, KeyCode::Char('j')); // onto the pinned block
+    press(&mut view, KeyCode::Enter); // fold
+    assert_eq!(
+        view.labels(),
+        [
+            "Browse all countries",
+            "▸ pinned",
+            "Stations without a country",
+            "Browse genres & tags",
+            "", // the dotted rule, display only
+            "▾ favourites",
+            "★ Jazz One [MP3] · NO",
+        ],
+        "a folded block emits none of its rows, got: {:?}",
+        view.labels()
+    );
+}
+
+#[test]
+fn the_favourites_block_folds_and_never_hides_the_rule() {
+    let mut view = view();
+    let rows = view.visible_rows();
+    let rule = rows
+        .iter()
+        .position(|row| row.kind == RowKind::Rule)
+        .expect("the dotted rule stays above the favourites (S2)");
+    assert_eq!(
+        rows[rule + 1].label,
+        "▾ favourites",
+        "the favourites stand behind the rule as a block"
+    );
+    assert_eq!(
+        rows[rule + 1].fact,
+        "1 favourite",
+        "the block's own wording counts"
+    );
+    assert_eq!(
+        rows[rule + 2].label,
+        "★ Jazz One [MP3] · NO",
+        "the favourites stand right under their block row"
+    );
+
+    // The last row is the favourite; one up is its block row.
+    press(&mut view, KeyCode::Char('G'));
+    press(&mut view, KeyCode::Char('k'));
+    assert_eq!(
+        view.labels()[view.cursor()],
+        "▾ favourites",
+        "the cursor rests on the block row"
+    );
+    press(&mut view, KeyCode::Enter);
+    let labels = view.labels();
+    assert_eq!(
+        labels,
+        [
+            "Browse all countries",
+            "▾ pinned",
+            "★ Germany",
+            "Stations without a country",
+            "Browse genres & tags",
+            "", // the rule stays, opened or folded
+            "▸ favourites",
+        ],
+        "the favourites fold away behind their rule, got: {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|label| is_favorite_station_label(label)),
+        "a folded favourites block emits none of its rows, got: {labels:?}"
+    );
+    assert_eq!(
+        labels[view.cursor()],
+        "▸ favourites",
+        "after a toggle the cursor clamps to a selectable row (S3)"
+    );
+}
+
+#[test]
+fn a_pin_row_still_opens_its_place_while_the_block_stands_open() {
+    let mut view = view();
+    let walk = view
+        .visible_rows()
+        .iter()
+        .position(|row| row.label == "★ Germany")
+        .expect("the pin is visible while the block stands open");
+    for _ in 0..walk {
+        press(&mut view, KeyCode::Char('j'));
+    }
+    assert_eq!(view.labels()[view.cursor()], "★ Germany");
+    press(&mut view, KeyCode::Enter);
+    assert_eq!(
+        view.place(),
+        &Place::Country {
+            code: String::from("DE"),
+            name: String::from("Germany"),
+            state: String::new(),
+        },
+        "a pin's row plays its old role under the new block"
+    );
 }
 
 #[test]
@@ -455,15 +797,23 @@ fn enter_on_a_country_opens_its_stations() {
         &Place::Countries,
         "the first section opens the country index"
     );
-    assert_eq!(view.labels(), ["Norway", "Germany"], "the index is listed");
+    assert_eq!(
+        view.labels(),
+        ["Norway (near you)", "Norway", "Germany"],
+        "the index opens with the home country first (S2), got: {:?}",
+        view.labels()
+    );
+    let rows = view.visible_rows();
+    let countries: Vec<_> = rows
+        .iter()
+        .filter(|row| matches!(row.kind, RowKind::Country { .. }))
+        .collect();
     assert!(
-        view.labels().iter().all(|label| view
-            .visible_rows()
-            .iter()
-            .any(|row| &row.label == label && row.fact.contains("stations"))),
-        "every country says how many stations it has"
+        countries.iter().all(|row| row.fact.contains("stations")),
+        "every country of the index says how many stations it has, got: {rows:?}",
     );
 
+    press(&mut view, KeyCode::Char('j')); // past the near-you row: Norway
     press(&mut view, KeyCode::Char('j')); // onto Germany
     press(&mut view, KeyCode::Enter);
     assert_eq!(
@@ -568,6 +918,7 @@ fn a_second_place_shows_nothing_from_the_first_before_its_own_answer() {
     view.back();
     view.back();
     press(&mut view, KeyCode::Enter); // country index
+    press(&mut view, KeyCode::Char('j')); // past the near-you row: Norway
     press(&mut view, KeyCode::Char('j')); // onto Germany
     press(&mut view, KeyCode::Enter);
     assert!(
@@ -741,7 +1092,8 @@ fn shift_f_filters_the_focused_list_and_clearing_restores_it() {
     assert_eq!(
         view.labels().len(),
         8,
-        "clearing restores every section row and the favourites' rule and header"
+        "clearing restores every section row, the pinned block and the \
+         favourites' rule and block row"
     );
 }
 
@@ -755,8 +1107,8 @@ fn the_filter_belongs_to_the_focused_list_alone() {
     }
     assert_eq!(
         view.labels(),
-        ["Norway"],
-        "the index is filtered, got: {:?}",
+        ["Norway (near you)", "Norway"],
+        "the index is filtered, the near-you row matching like a country of it, got: {:?}",
         view.labels()
     );
 
@@ -996,7 +1348,9 @@ fn f_on_a_place_pins_it_and_f_on_a_pinned_place_unpins_it() {
         view.labels()
     );
 
-    // The pinned row sits after Germany's; f on it takes the pin off again.
+    // The pinned row sits inside the pinned block: its block row first,
+    // then the other pin, then the new one. f on it takes the pin off
+    // again.
     press(&mut view, KeyCode::Char('j'));
     press(&mut view, KeyCode::Char('j'));
     press(&mut view, KeyCode::Char('j'));
@@ -1622,7 +1976,7 @@ fn the_no_country_section_lists_own_stations_then_no_country_favourites() {
         [
             "Stations without a country",
             "", // the dotted rule
-            "favourites",
+            "▾ favourites",
             "★ Jazz One [MP3] · NO",
             "★ Free Radio",
         ],
@@ -2168,7 +2522,6 @@ fn the_radio_list_draws_its_sections_and_lights_the_selected_row() {
     for expected in [
         "Radio",
         "Browse all countries",
-        "Norway (near you)",
         "★ Germany",
         "Stations without a country",
         "Browse genres & tags",
@@ -2199,7 +2552,7 @@ fn the_radio_list_draws_its_sections_and_lights_the_selected_row() {
         "the rule and the header take no row number, got:\n{screen}"
     );
     assert!(
-        screen.contains("6. ★ Jazz One"),
+        screen.contains("5. ★ Jazz One"),
         "the favourite keeps the last selectable number, got:\n{screen}"
     );
 
@@ -2433,7 +2786,7 @@ fn the_playing_favourite_is_marked_in_the_favourites_section() {
         PlayState::Playing,
     )));
     assert!(
-        screen(&view).contains("▶ 6. ★ Jazz One [MP3] · NO"),
+        screen(&view).contains("▶ 5. ★ Jazz One [MP3] · NO"),
         "the favourite that plays is marked where it lives, got:\n{}",
         screen(&view)
     );
@@ -2467,7 +2820,7 @@ fn the_playing_station_is_recognised_however_its_url_is_spelled() {
         PlayState::Playing,
     )));
     assert!(
-        screen(&view).contains("▶ 6. ★ Jazz One [MP3] · NO"),
+        screen(&view).contains("▶ 5. ★ Jazz One [MP3] · NO"),
         "the station key matches the playing station however it is spelled, got:\n{}",
         screen(&view)
     );
@@ -2859,14 +3212,22 @@ fn the_page_keys_move_the_radio_cursor_by_a_page() {
         .draw(|frame| view.render(frame, frame.area(), &Theme::default()))
         .expect("the frame draws");
 
+    // One page down lands on `Browse genres & tags`: a selectable row, so
+    // the cursor rests there — the page keys never land inside the dark.
     press(&mut view, KeyCode::PageDown);
-    assert!(
-        view.cursor() > 1,
-        "pgdn moved the cursor more than one row, got {}",
-        view.cursor()
+    assert_eq!(
+        view.labels()[view.cursor()],
+        "Browse genres & tags",
+        "pgdn moved the cursor a page down, got {:?}",
+        view.labels()[view.cursor()]
     );
     press(&mut view, KeyCode::PageUp);
-    assert_eq!(view.cursor(), 0, "pgup moved back to the first row");
+    assert_eq!(
+        view.cursor(),
+        0,
+        "pgup moved the cursor back a page, got {}",
+        view.cursor()
+    );
 
     // ctrl+d is pgdn's alias, and a page never wraps past the end.
     press(&mut view, KeyCode::End);

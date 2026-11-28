@@ -1,12 +1,30 @@
-//! Country detection tests (spec S5): the station's country comes from the
-//! locale — `LC_ALL`, then `LC_MESSAGES`, then `LANG` — never from a
-//! timezone, never from geo-IP, and nothing is read, written or mutated to
-//! get it. The environment always arrives as a closure.
+//! Country detection tests (spec S5, revised in the author's report): the
+//! station's country comes from the timezone the machine would use — mapped
+//! through the OS's own `zone.tab` — and from the locale when the zone names
+//! no country: `LC_ALL`, then `LC_MESSAGES`, then `LANG`. Never from geo-IP,
+//! and nothing is mutated to get it. The environment, the zone and the table
+//! all arrive as arguments.
 //!
 //! All fixtures are string literals in this file: no network, no files
 //! outside the repo, no new dependencies, no real environment reads.
 
-use velo::radio::country::{detect, from_locale};
+use velo::radio::country::{country_of_zone, detect, detect_with, from_locale, zone_name};
+
+/// A `zone.tab` in the shape the tz database ships: country, coordinates,
+/// zone, comment, tab separated, comments with `#`. The zones are real; the
+/// coordinates are the file's, copied for the three lines the tests use.
+const ZONE_TAB: &str = "\
+# tzdb timezone descriptions
+MX\t+1924-09909\tAmerica/Mexico_City\tCentral Mexico
+ES\t+4024-00341\tEurope/Madrid\tSpain (mainland)
+US\t+404251-0740023\tAmerica/New_York\tEastern (most areas)
+";
+
+/// An environment where the locale says the United States — the author's
+/// machine, `LANG=en_US.UTF-8`, standing in Mexico.
+fn env_en_us() -> impl Fn(&str) -> Option<String> {
+    env_of(&[("LANG", "en_US.UTF-8")])
+}
 
 /// An environment map for `detect`: the closure the production caller would
 /// build from `std::env::var`, pinned to these literals.
@@ -151,4 +169,123 @@ fn detect_never_touches_a_real_environment() {
     // Passing one that answers nothing must produce `None` even though the
     // ambient environment may carry LC_ALL/LC_MESSAGES/LANG.
     assert_eq!(detect(|_| None), None);
+}
+
+#[test]
+fn a_zone_that_names_a_country_wins_over_the_locale() {
+    // The author's report: `LANG=en_US.UTF-8` on a machine whose zone is
+    // Mexico City said "The United States Of America (near you)".
+    let detected = detect_with(env_en_us(), Some("America/Mexico_City"), Some(ZONE_TAB));
+    assert_eq!(detected, Some("MX".to_string()));
+}
+
+#[test]
+fn the_zone_wins_even_when_the_locale_names_another_country() {
+    let env = env_of(&[("LC_ALL", "de_DE.UTF-8")]);
+    let detected = detect_with(env, Some("America/Mexico_City"), Some(ZONE_TAB));
+    assert_eq!(detected, Some("MX".to_string()));
+}
+
+#[test]
+fn a_zone_the_table_does_not_name_falls_back_to_the_locale() {
+    // `Etc/UTC` is a zone, not a place: it must never invent a country.
+    let detected = detect_with(env_en_us(), Some("Etc/UTC"), Some(ZONE_TAB));
+    assert_eq!(detected, Some("US".to_string()));
+}
+
+#[test]
+fn no_zone_falls_back_to_the_locale() {
+    assert_eq!(
+        detect_with(env_en_us(), None, Some(ZONE_TAB)),
+        Some("US".to_string())
+    );
+}
+
+#[test]
+fn no_table_falls_back_to_the_locale() {
+    assert_eq!(
+        detect_with(env_en_us(), Some("America/Mexico_City"), None),
+        Some("US".to_string())
+    );
+}
+
+#[test]
+fn no_zone_and_no_locale_country_is_none() {
+    assert_eq!(detect_with(env_without(), None, Some(ZONE_TAB)), None);
+}
+
+#[test]
+fn a_country_field_that_is_not_two_letters_is_no_country() {
+    let table = "MEX\t+1924-09909\tAmerica/Mexico_City\tCentral Mexico\n";
+    let detected = detect_with(env_en_us(), Some("America/Mexico_City"), Some(table));
+    assert_eq!(detected, Some("US".to_string()));
+}
+
+#[test]
+fn country_of_zone_reads_the_tab_separated_table() {
+    assert_eq!(
+        country_of_zone(ZONE_TAB, "America/Mexico_City"),
+        Some("MX".to_string())
+    );
+    assert_eq!(
+        country_of_zone(ZONE_TAB, "Europe/Madrid"),
+        Some("ES".to_string())
+    );
+}
+
+#[test]
+fn country_of_zone_ignores_comments_and_unknown_zones() {
+    assert_eq!(country_of_zone(ZONE_TAB, "America/Nowhere"), None);
+    assert_eq!(country_of_zone("", "America/Mexico_City"), None);
+    // A comment carries the same words and must never match.
+    let commented = "# MX\t+1924-09909\tAmerica/Mexico_City\tCentral Mexico\n";
+    assert_eq!(country_of_zone(commented, "America/Mexico_City"), None);
+}
+
+#[test]
+fn a_line_without_its_fields_is_no_country() {
+    let short = "MX\tAmerica/Mexico_City\n";
+    assert_eq!(country_of_zone(short, "America/Mexico_City"), None);
+}
+
+#[test]
+fn zone_name_reads_the_shapes_tz_takes() {
+    // `TZ` may carry a POSIX colon, a bare zone, or a path to the file.
+    assert_eq!(
+        zone_name("America/Mexico_City"),
+        Some("America/Mexico_City".to_string())
+    );
+    assert_eq!(
+        zone_name(":America/Mexico_City"),
+        Some("America/Mexico_City".to_string())
+    );
+    assert_eq!(
+        zone_name("/var/db/timezone/zoneinfo/America/Mexico_City"),
+        Some("America/Mexico_City".to_string())
+    );
+    assert_eq!(
+        zone_name(" /usr/share/zoneinfo/Europe/Madrid\n"),
+        Some("Europe/Madrid".to_string())
+    );
+}
+
+#[test]
+fn zone_name_rejects_what_is_not_a_zone() {
+    // No territory, no zone: `UTC` and `GMT` are labels, not places, and a
+    // POSIX rule (`MST7MDT`) is not a name either.
+    assert_eq!(zone_name("UTC"), None);
+    assert_eq!(zone_name(""), None);
+    assert_eq!(zone_name("MST7MDT"), None);
+    assert_eq!(zone_name("/etc/localtime"), None);
+}
+
+#[test]
+fn a_zone_shared_by_several_countries_takes_the_first() {
+    // `zone1970.tab` files such a zone under every country it serves; the
+    // first is the zone's own, and that is the one the row can be built from.
+    let table = "CH,DE,LI\t+4723+00832\tEurope/Zurich\tSwitzerland (most parts)\n";
+    assert_eq!(
+        country_of_zone(table, "Europe/Zurich"),
+        Some("CH".to_string())
+    );
 }

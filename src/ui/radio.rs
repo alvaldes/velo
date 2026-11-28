@@ -16,13 +16,13 @@
 //! nothing here posts anything.
 //!
 //! The sections, in order and only when they have content: browse all
-//! countries, the user's own country (`Norway (near you)`) with its regions
-//! once their index is fetched (T6d), the pinned places (`★ Germany`), the
-//! stations that belong to no country, and browse genres & tags — and below
-//! them, behind a dotted rule that closes the list above and their own
-//! header, the favourites (`★ Name [codec] · CC`) (S5, revised in #22). Each
-//! *place* below the sections
-//! lists its own stations (`Name [128k] · CC`) and nothing else: the top is
+//! countries, the pinned places (`★ Germany`), the stations that belong to
+//! no country, and browse genres & tags — the user's own country is the
+//! first row of the countries list (S2), not a section of the top — and
+//! below them, behind a dotted rule that closes the list above and
+//! under their own collapsible block, the favourites (`★ Name [codec] ·
+//! CC`) (S5, revised in #22, radio-folds S2). Each *place* below the sections lists its own stations
+//! (`Name [128k] · CC`) and nothing else: the top is
 //! a section list and never shows station rows, and a place's answer renders
 //! only in that exact place (S9), with stations the codec filter rejects
 //! marked so the user can tell before pressing enter.
@@ -140,7 +140,10 @@ pub enum RadioOutcome {
 pub enum Place {
     /// The section list.
     Top,
-    /// The country index (`Browse all countries`, or `N`).
+    /// The country index (`Browse all countries`, or `N`). Its first row
+    /// is the user's own country, `<country> (near you)`, when one is
+    /// known (S2); opening it is the country place, whose regions stand
+    /// above the stations.
     Countries,
     /// The tag index (`Browse genres & tags`).
     Tags,
@@ -293,33 +296,42 @@ pub enum RowKind {
     /// favourites (S5, revised in #22). Display only: no number, and the
     /// cursor never rests on it.
     Rule,
-    /// A section header: a title above its rows. Display only: no number,
-    /// and the cursor never rests on it.
-    Header {
-        /// The header's title.
+
+    /// A collapsible block row (radio-folds, S1): a title that opens and
+    /// closes the rows under it, read `▸ <title>` while folded and
+    /// `▾ <title>` while expanded. It is a control — the cursor rests on
+    /// it, `enter` and `space` toggle the fold, `f`, `a` and `i` do
+    /// nothing — yet it takes no number (like the cliamp live row): it
+    /// labels the rows it heads, it is not one.
+    Block {
+        /// The block's title.
         title: String,
+        /// Whether the block sits folded: its rows are emitted only while
+        /// it is not.
+        folded: bool,
+        /// The key this session remembers the fold under: per block and
+        /// per place, never written to disk (S2).
+        key: String,
     },
 }
 
 impl RowKind {
     /// Whether the cursor may rest on the row and its number counts: the
-    /// dotted rule and a section header are display only — there is nothing
-    /// to act on, so the navigation never lands on them and they take no
-    /// row number (S5, #22). The cliamp live row (issue #68) is the one
-    /// selectable row that still takes no number: it stands above the
-    /// songs the way a section header stands above its rows, so the songs
-    /// keep counting from one.
+    /// dotted rule is display only — there is nothing to act on, so the
+    /// navigation never lands on it. A collapsible block row is a control
+    /// (S1): the cursor may rest on it, and its keys act on the fold.
     #[must_use]
     fn selectable(&self) -> bool {
-        !matches!(self, RowKind::Rule | RowKind::Header { .. })
+        !matches!(self, RowKind::Rule)
     }
 
     /// Whether the row takes a number in the list: every selectable row
-    /// except the cliamp live row (issue #68), whose place above the songs
-    /// is the header's, not the first song's.
+    /// except the cliamp live row (issue #68) and a collapsible block row
+    /// (S1). Both stand above the rows they label, so those keep counting
+    /// from one — and folding such a block leaves no gap behind (S1).
     #[must_use]
     fn numbered(&self) -> bool {
-        self.selectable() && !matches!(self, RowKind::CliampLive { .. })
+        self.selectable() && !matches!(self, RowKind::CliampLive { .. } | RowKind::Block { .. })
     }
 }
 
@@ -361,8 +373,13 @@ pub struct RadioView {
     /// The country index, as `/countries` answered.
     countries: Vec<Country>,
     /// The user's own country's regions, as `/states/<home>/` answered
-    /// (T6d, S5).
+    /// (T6d, now S2).
     states: Vec<State>,
+    /// Whether the state index has answered, loaded or empty (S2): the
+    /// near-you row of the countries list says the region count when the
+    /// index answered and nothing before, even though an empty answer is
+    /// still an answer.
+    states_answered: bool,
     /// The tag index, as `/tags` answered.
     tags: Vec<Tag>,
     /// The user's own ISO 3166-1 code, when `country::detect` and the
@@ -390,16 +407,19 @@ pub struct RadioView {
     stack: Vec<Place>,
     /// The selected row of the visible list.
     cursor: usize,
-    /// The filter text typed after `F`.
+    /// The filter text typed after `F`, or after `/` in the two index
+    /// places (S3).
     filter: String,
-    /// Whether printable keys type into the filter (between `F` and `enter`).
+    /// Whether printable keys type into the filter (between `F` — or `/` in
+    /// the two index places, S3 — and `enter`).
     typing: bool,
-    /// The name typed into the search box after `/`: what `enter` hands the
-    /// directory (S9, issue #15). Never the filter — a search is one request
-    /// for a name, not a narrowing of the list already loaded.
+    /// The name typed into the search box after `/` in a station place (S3
+    /// keeps `/` in the two index places on the filter): what `enter` hands
+    /// the directory (S9, issue #15). Never the filter — a search is one
+    /// request for a name, not a narrowing of the list already loaded.
     query: String,
-    /// Whether printable keys type into the search box (between `/` and
-    /// `enter`).
+    /// Whether printable keys type into the search box (between `/` in a
+    /// station place and `enter`).
     naming: bool,
     /// The order a place's stations are loaded in.
     order: Order,
@@ -457,6 +477,12 @@ pub struct RadioView {
     /// view's birth and after every song toggle; the view never reads the
     /// store and never guesses the star.
     favourite_songs: Vec<String>,
+    /// The fold of every collapsible block seen this session, keyed per
+    /// block and per place (radio-folds, S2): folding Mexico's regions says
+    /// nothing about another country's. A key the map does not hold answers
+    /// the block's own default; the map itself is the view's, never the
+    /// store's — folding is never written to disk.
+    folds: std::collections::HashMap<String, bool>,
 }
 
 impl RadioView {
@@ -473,6 +499,7 @@ impl RadioView {
             store,
             countries,
             states: Vec::new(),
+            states_answered: false,
             tags,
             own_country,
             catalog: Vec::new(),
@@ -499,6 +526,7 @@ impl RadioView {
             cliamp_songs: Vec::new(),
             cliamp_songs_place: None,
             favourite_songs: Vec::new(),
+            folds: std::collections::HashMap::new(),
         }
     }
 
@@ -518,6 +546,18 @@ impl RadioView {
     pub fn set_catalog(&mut self, place: Place, stations: Vec<Station>) {
         self.catalog = stations;
         self.catalog_place = Some(place);
+        self.clamp();
+    }
+
+    /// Appends one more page of `place`'s stations (S1). Only the place the
+    /// pages were asked for grows: the first page of a place opens its slot,
+    /// and a page for another place never lands in it (S9).
+    pub fn append_catalog(&mut self, place: Place, stations: Vec<Station>) {
+        if self.catalog_place.as_ref() != Some(&place) {
+            self.set_catalog(place, stations);
+            return;
+        }
+        self.catalog.extend(stations);
         self.clamp();
     }
 
@@ -614,10 +654,11 @@ impl RadioView {
     }
 
     /// Replaces the home country's state index, as `/states/<home>/`
-    /// answered (T6d). The rows appear at the top beside the places; an
-    /// empty answer is still an answer.
+    /// answered (T6d). The rows render inside the country place, above its
+    /// stations; an empty answer is still an answer.
     pub fn set_states(&mut self, states: Vec<State>) {
         self.states = states;
+        self.states_answered = true;
         self.clamp();
     }
 
@@ -727,9 +768,9 @@ impl RadioView {
             .collect()
     }
 
-    /// The row the cursor stands on, if the list has one and it is a row a
-    /// person can act on: the rule and the headers answer `None`, so
-    /// `enter`, `f` and `a` on them do nothing.
+    /// The row the cursor stands on, if the list has one: the dotted rule
+    /// answers `None` — there is nothing to act on — while a block row
+    /// answers itself, its keys acting on the fold (S1).
     #[must_use]
     pub fn selection(&self) -> Option<Row> {
         let row = self.visible_rows().into_iter().nth(self.cursor)?;
@@ -741,8 +782,8 @@ impl RadioView {
     /// ([`crate::radio::directory::refusal`]) — the same reason `✗` marked
     /// the row with (S1, issue #19). Every other row kind answers `None`:
     /// favourites and hand-added stations skip the filter by design, so
-    /// their playing is never a refusal, and a playable station has none
-    /// to give.
+    /// their playing is never a refusal, a playable station has none to
+    /// give, and a block row raises or lowers, it never refuses.
     #[must_use]
     pub fn selected_refusal(&self) -> Option<String> {
         let row = self.selection()?;
@@ -759,7 +800,8 @@ impl RadioView {
 
     /// Applies one key press. Keys the view does not own answer
     /// [`RadioOutcome::Pass`] and still reach the rest of the keymap, so
-    /// `space`, the volume and `q` keep working over the radio.
+    /// the volume and `q` keep working over the radio — and `space` too,
+    /// unless it stands on a block row, where it folds or unfolds (S1).
     #[must_use]
     pub fn key(&mut self, event: KeyEvent) -> RadioOutcome {
         if self.order_card.is_some() {
@@ -805,6 +847,7 @@ impl RadioView {
                 RadioOutcome::Handled
             }
             KeyCode::Enter => self.enter(),
+            KeyCode::Char(' ') => self.toggle_block_or_pass(),
             KeyCode::Char('a') => self.append_station(),
             // The paging keys (issue #38): `pgdn`/`pgup` and
             // `ctrl+d`/`ctrl+u` a page of the rendered rows at a time;
@@ -823,6 +866,14 @@ impl RadioView {
             }
             KeyCode::Char('u') if event.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.page_step(false);
+                RadioOutcome::Handled
+            }
+            // The index lists are lists of places, not of stations (S3):
+            // `/` there opens the filter over that list, exactly what `F`
+            // does; every other place keeps `/` on the directory's station
+            // search (S9, issue #15).
+            KeyCode::Char('/') if matches!(self.place, Place::Countries | Place::Tags) => {
+                self.typing = true;
                 RadioOutcome::Handled
             }
             KeyCode::Char('/') => {
@@ -876,9 +927,11 @@ impl RadioView {
         }
     }
 
-    /// Opens the search box: `/` asks the directory for a name (S9, issue
-    /// #15). Standing in a search prefills the box with the name that
-    /// produced it, so refining one edits it instead of retyping it.
+    /// Opens the search box: `/` in a station place asks the directory for
+    /// a name (S9, issue #15) — in the two index places `/` opens the
+    /// filter instead (S3). Standing in a search prefills the box with the
+    /// name that produced it, so refining one edits it instead of retyping
+    /// it.
     fn open_search(&mut self) {
         self.query.clear();
         if let Place::Search { name } = &self.place {
@@ -935,24 +988,24 @@ impl RadioView {
     }
 
     /// Moves the cursor down to the next row a person can act on, skipping
-    /// the rule and the headers; from the last one it wraps to the first
-    /// (issue #36).
+    /// the rule; from the last one it wraps to the first (issue #36).
     pub fn select_next(&mut self) {
         self.step_cursor(true);
     }
 
     /// Moves the cursor up to the previous row a person can act on,
-    /// skipping the rule and the headers; from the first one it wraps to
-    /// the last (issue #36).
+    /// skipping the rule; from the first one it wraps to the last
+    /// (issue #36).
     pub fn select_prev(&mut self) {
         self.step_cursor(false);
     }
 
     /// One step of the wrapped navigation (issue #36): the nearest row a
     /// person can act on, searching from the cursor's neighbour in the
-    /// step's direction and wrapping past the ends, so the rule and the
-    /// headers are never landed on. With no row to act on at all the
-    /// cursor stays put.
+    /// step's direction and wrapping past the ends, so the rule is never
+    /// landed on — while the block rows are controls the navigation rests
+    /// on like any row (S1). With no row to act on at all the cursor
+    /// stays put.
     fn step_cursor(&mut self, forward: bool) {
         let rows = self.visible_rows();
         if rows.is_empty() {
@@ -992,7 +1045,7 @@ impl RadioView {
 
     /// Moves the cursor a page of rows down or up (issue #38) — the rows
     /// the last render showed — stopping at the ends, and never landing on
-    /// the rule or a header.
+    /// the rule.
     fn page_step(&mut self, down: bool) {
         let rows = self.visible_rows();
         if rows.is_empty() {
@@ -1008,8 +1061,7 @@ impl RadioView {
     }
 
     /// Keeps the cursor inside the visible list after its length changed,
-    /// and off the rule and the headers: it snaps to the nearest row a
-    /// person can act on.
+    /// and off the rule: it snaps to the nearest row a person can act on.
     fn clamp(&mut self) {
         let rows = self.visible_rows();
         if rows.is_empty() {
@@ -1026,11 +1078,43 @@ impl RadioView {
         }
     }
 
+    /// `space` on the selected row: a collapsible block row folds or
+    /// unfolds, the way `enter` does (S1); every other row passes the key
+    /// through untouched, so the rest of the keymap keeps it (the volume
+    /// still turns when the cursor stands on a station).
+    fn toggle_block_or_pass(&mut self) -> RadioOutcome {
+        let Some(row) = self.selection() else {
+            return RadioOutcome::Pass;
+        };
+        match row.kind {
+            RowKind::Block { key, folded, .. } => {
+                self.toggle_fold(key, folded);
+                RadioOutcome::Handled
+            }
+            _ => RadioOutcome::Pass,
+        }
+    }
+
+    /// Whether the block of `key` sits folded, answering the block's own
+    /// default when this session never touched it (S2).
+    fn folded(&self, key: &str, folded_by_default: bool) -> bool {
+        self.folds.get(key).copied().unwrap_or(folded_by_default)
+    }
+
+    /// Flips the fold of the block `key` names opposite its current state,
+    /// and clamps the cursor to a selectable row of what is left (S3). The
+    /// fold is the session's only: it lands in the view's map, never in
+    /// the store, and never on disk.
+    fn toggle_fold(&mut self, key: String, folded: bool) {
+        self.folds.insert(key, !folded);
+        self.clamp();
+    }
+
     /// Opens the highlighted section or row: a browse row opens its index, a
-    /// place row enters the place, and a station row hands the station to
-    /// the shell to queue and play ([`RadioOutcome::Play`], T6c) — a station
-    /// the codec filter rejects is never handed over (S8). Nothing here
-    /// plays; the shell does.
+    /// block row folds or unfolds (S1), a place row enters the place, and a
+    /// station row hands the station to the shell to queue and play
+    /// ([`RadioOutcome::Play`], T6c) — a station the codec filter rejects is
+    /// never handed over (S8). Nothing here plays; the shell does.
     #[must_use]
     pub fn enter(&mut self) -> RadioOutcome {
         let Some(row) = self.selection() else {
@@ -1042,6 +1126,13 @@ impl RadioView {
         // the row's fact names both letters.
         if matches!(&row.kind, RowKind::AskCountry { .. }) {
             self.answer_country(true);
+            return RadioOutcome::Handled;
+        }
+        if let RowKind::Block { key, folded, .. } = &row.kind {
+            // A block row is a control (S1): `enter` toggles the fold —
+            // entering its rows is the way through it, not a step of the
+            // place stack — and the cursor clamps to what is left (S3).
+            self.toggle_fold(key.clone(), *folded);
             return RadioOutcome::Handled;
         }
         if let RowKind::CliampSong { song } = &row.kind {
@@ -1113,7 +1204,7 @@ impl RadioView {
             | RowKind::CliampLive { .. }
             | RowKind::AskCountry { .. }
             | RowKind::Rule
-            | RowKind::Header { .. } => None,
+            | RowKind::Block { .. } => None,
         };
         if let Some(place) = next {
             self.open_place(place);
@@ -1147,7 +1238,7 @@ impl RadioView {
     /// rejected answers with [`RadioOutcome::ReportIssue`] — the report's
     /// facts, from the station and the directory's [`refusal`] (S3, issue
     /// #19). Every other row — a playable station, a favourite, a hand-added
-    /// station, a place, the rule, a header — passes the key through
+    /// station, a place, the rule, a block row — passes the key through
     /// untouched, so the rest of the keymap keeps it and a future global
     /// binding stays free.
     fn report_issue(&self) -> RadioOutcome {
@@ -1220,6 +1311,12 @@ impl RadioView {
         self.catalog_place = None;
         self.cliamp_songs = Vec::new();
         self.cliamp_songs_place = None;
+        // A place can open on a block row now (S1): the country place's
+        // first row is its `regions` block — a control the cursor may rest
+        // on, one `enter` from its rows. The clamp still puts the cursor
+        // on the first selectable row, the way `back` already does with
+        // the place it returns to.
+        self.clamp();
     }
 
     /// Goes back one level, restoring where `enter` came from. At the top
@@ -1257,8 +1354,8 @@ impl RadioView {
 
     /// Answers the country question on the selected `Use my location` row:
     /// `y` stores the locale's country, `n` stores the decline. Either
-    /// answer marks the store for saving; the row then becomes the
-    /// near-you row, or goes away (T6b, S5).
+    /// answer marks the store for saving; the answer then shows as the
+    /// near-you row inside the countries list, or goes away (T6b, S5).
     fn answer_country(&mut self, yes: bool) {
         let Some(code) = self.country_ask.take() else {
             return;
@@ -1303,7 +1400,8 @@ impl RadioView {
     /// nothing and says so on that same line. A cliamp song is handed to
     /// the shell ([`RadioOutcome::MarkSong`]: a song is a track, and its
     /// mark lives in `library.toml`, the shell's file), and a browse row,
-    /// a tag or a header row does nothing. Every store toggle decides on
+    /// a tag or a block row does nothing: a block row's keys belong to
+    /// the fold (S1). Every store toggle decides on
     /// the station key, never on the URL as written, and every change
     /// marks the store for saving (T6b).
     pub fn toggle_mark(&mut self) -> RadioOutcome {
@@ -1402,16 +1500,21 @@ impl RadioView {
             | RowKind::Tag { .. }
             | RowKind::AskCountry { .. }
             | RowKind::Rule
-            | RowKind::Header { .. } => {}
+            | RowKind::Block { .. } => {}
         }
         RadioOutcome::Handled
     }
 
-    /// The display name of one ISO code, from the index when it is there.
-    fn country_name(&self, code: &str) -> String {
+    /// The index entry of one ISO code, when `/countries` has answered.
+    fn country(&self, code: &str) -> Option<&Country> {
         self.countries
             .iter()
             .find(|country| country.iso_3166_1 == code)
+    }
+
+    /// The display name of one ISO code, from the index when it is there.
+    fn country_name(&self, code: &str) -> String {
+        self.country(code)
             .map_or_else(|| code.to_owned(), |country| country.name.clone())
     }
 
@@ -1419,10 +1522,23 @@ impl RadioView {
     fn rows(&self) -> Vec<Row> {
         match &self.place {
             Place::Top => self.top_rows(),
-            Place::Countries => self
-                .countries
-                .iter()
-                .map(|country| Row {
+            Place::Countries => {
+                // The home country leads the index (S2): one row naming it
+                // `near you` and, once the state index answered, how many
+                // regions it holds. The index rows follow unchanged.
+                let mut rows = Vec::new();
+                if let Some(code) = self.own_country.clone() {
+                    rows.push(Row {
+                        label: format!("{} (near you)", self.country_name(&code)),
+                        fact: if self.states_answered {
+                            plural(self.states.len(), "region", "regions")
+                        } else {
+                            String::new()
+                        },
+                        kind: RowKind::NearYou { code },
+                    });
+                }
+                rows.extend(self.countries.iter().map(|country| Row {
                     label: country.name.clone(),
                     fact: plural(
                         usize::try_from(country.stationcount).unwrap_or(usize::MAX),
@@ -1433,8 +1549,9 @@ impl RadioView {
                         code: country.iso_3166_1.clone(),
                         name: country.name.clone(),
                     },
-                })
-                .collect(),
+                }));
+                rows
+            }
             Place::Tags => self
                 .tags
                 .iter()
@@ -1450,7 +1567,60 @@ impl RadioView {
                     },
                 })
                 .collect(),
-            Place::Country { .. } | Place::Tag { .. } | Place::Search { .. } => {
+            Place::Country { code, state, .. } => {
+                // The stations render only in the place they belong to
+                // (S9): before the answer lands, or after a stale answer
+                // for another place arrived, the place lists nothing.
+                let catalog = if self.catalog_place.as_ref() == Some(&self.place) {
+                    self.catalog_rows()
+                } else {
+                    Vec::new()
+                };
+                // The home country's own place opens with its regions
+                // (S2): a `regions` block, then a `stations` block, each
+                // collapsible and remembered for the session per place
+                // (S1). `regions` folds by default: the first station is
+                // one row away, not two hundred and twenty regions. A
+                // country that is not the home country, or one asking for
+                // one region, lists its stations alone. The blocks stand
+                // even while the stations are still being loaded: the rows
+                // arrive under the second one.
+                if state.is_empty()
+                    && self.own_country.as_deref() == Some(code.as_str())
+                    && !self.states.is_empty()
+                {
+                    let regions_key = format!("country|{code}|regions");
+                    let stations_key = format!("country|{code}|stations");
+                    let regions_folded = self.folded(&regions_key, true);
+                    let stations_folded = self.folded(&stations_key, false);
+                    let mut rows = vec![block_row(
+                        String::from("regions"),
+                        regions_key,
+                        regions_folded,
+                        self.states.len(),
+                        "region",
+                        "regions",
+                    )];
+                    if !regions_folded {
+                        rows.extend(self.region_rows(code));
+                    }
+                    rows.push(block_row(
+                        String::from("stations"),
+                        stations_key,
+                        stations_folded,
+                        catalog.len(),
+                        "station",
+                        "stations",
+                    ));
+                    if !stations_folded {
+                        rows.extend(catalog);
+                    }
+                    rows
+                } else {
+                    catalog
+                }
+            }
+            Place::Tag { .. } | Place::Search { .. } => {
                 // The answer renders only in the place it belongs to
                 // (S9): before it lands, or after a stale answer for
                 // another place arrived, the place lists nothing.
@@ -1464,6 +1634,33 @@ impl RadioView {
             Place::CliampChannel { id, .. } => self.cliamp_channel_place_rows(id),
             Place::NoCountry => self.no_country_rows(),
         }
+    }
+
+    /// The home country's regions (T6d, now rendered by S2): each row opens
+    /// its region's stations and pins through [`Pinned`] with the region in
+    /// `state`, the way a country does. They render only inside the home
+    /// country's own [`Place::Country`], under the `regions` block that
+    /// unfolds it, so the label is the region's own name; the
+    /// country is the place's and never re-read from the current home, so
+    /// an index that landed before the home changed still opens the regions
+    /// it actually lists.
+    fn region_rows(&self, code: &str) -> Vec<Row> {
+        self.states
+            .iter()
+            .map(|state| Row {
+                label: state.name.clone(),
+                fact: plural(
+                    usize::try_from(state.stationcount).unwrap_or(usize::MAX),
+                    "station",
+                    "stations",
+                ),
+                kind: RowKind::Region {
+                    code: code.to_owned(),
+                    name: state.country.clone(),
+                    state: state.name.clone(),
+                },
+            })
+            .collect()
     }
 
     /// The channels of the cliamp section (issue #48, S2): the channel's
@@ -1628,6 +1825,8 @@ impl RadioView {
         }
         // The country question takes the near-you row's place while it is
         // unanswered: one row, answered with `y`/`n` right on it (T6b, S5).
+        // Once answered, the near-you row and its regions live inside
+        // `Browse all countries` (S2), never at the top.
         if self.store.country.is_none()
             && let Some(code) = self.country_ask.clone()
         {
@@ -1637,50 +1836,38 @@ impl RadioView {
                 kind: RowKind::AskCountry { code },
             });
         }
-        if let Some(code) = self.own_country.clone() {
-            let name = self.country_name(&code);
-            rows.push(Row {
-                label: format!("{name} (near you)"),
-                fact: String::new(),
-                kind: RowKind::NearYou { code },
-            });
-        }
-        // The home country's regions, once `/states/<home>/` answered
-        // (T6d, S5): rows beside the places, each opening its region's
-        // stations and pinnable like a country. They sit right under the
-        // near-you row they belong to.
-        if self.own_country.is_some() {
-            for state in &self.states {
-                rows.push(Row {
-                    label: format!("{} › {}", state.country, state.name),
-                    fact: plural(
-                        usize::try_from(state.stationcount).unwrap_or(usize::MAX),
-                        "station",
-                        "stations",
-                    ),
-                    kind: RowKind::Region {
-                        code: self.own_country.clone().expect("just checked"),
-                        name: state.country.clone(),
-                        state: state.name.clone(),
-                    },
-                });
+        // The pinned block (S2): the pins stand under one collapsible block
+        // row instead of loose rows, and the block exists only while the
+        // store holds a pin. It starts expanded and is remembered for the
+        // session like any block (S1).
+        if !self.store.pinned.is_empty() {
+            let folded = self.folded(PINNED_BLOCK, false);
+            rows.push(block_row(
+                "pinned".to_owned(),
+                String::from(PINNED_BLOCK),
+                folded,
+                self.store.pinned.len(),
+                "pin",
+                "pins",
+            ));
+            if !folded {
+                for pinned in &self.store.pinned {
+                    let label = if pinned.state.is_empty() {
+                        starred(&pinned.name)
+                    } else {
+                        format!("{} · {}", starred(&pinned.name), pinned.state)
+                    };
+                    rows.push(Row {
+                        label,
+                        fact: String::new(),
+                        kind: RowKind::Pinned {
+                            code: pinned.code.clone(),
+                            name: pinned.name.clone(),
+                            state: pinned.state.clone(),
+                        },
+                    });
+                }
             }
-        }
-        for pinned in &self.store.pinned {
-            let label = if pinned.state.is_empty() {
-                starred(&pinned.name)
-            } else {
-                format!("{} · {}", starred(&pinned.name), pinned.state)
-            };
-            rows.push(Row {
-                label,
-                fact: String::new(),
-                kind: RowKind::Pinned {
-                    code: pinned.code.clone(),
-                    name: pinned.name.clone(),
-                    state: pinned.state.clone(),
-                },
-            });
         }
         // The stations that belong to no country (S4): the user's own
         // hand-added stations and the favourites saved without a
@@ -1712,8 +1899,9 @@ impl RadioView {
             });
         }
         // The favourites (S5, revised in #22): below the sections, behind
-        // a dotted rule that closes the list above and their own header.
-        // No favourite, no rule and no header — an empty section is not
+        // a dotted rule that closes the list above and under their own
+        // collapsible block row (radio-folds, S2).
+        // No favourite, no rule and no block — an empty section is not
         // drawn, and theirs is no exception.
         rows.extend(self.favourite_rows());
         // No station rows here (S9): the top is a section list. A place's
@@ -1736,34 +1924,41 @@ impl RadioView {
         }
     }
 
-    /// The favourites' closing block (S5, revised in #22): the dotted rule,
-    /// their header, and the favourite rows. Empty when there is no
+    /// The favourites' closing block (S5, revised in #22, radio-folds S2):
+    /// the dotted rule, their collapsible block row, and the favourite
+    /// rows. Empty when there is no
     /// favourite, so an empty section is never drawn.
     fn favourite_rows(&self) -> Vec<Row> {
-        let mut rows = Vec::new();
         if self.store.favorite.is_empty() {
-            return rows;
+            return Vec::new();
         }
-        rows.push(Row {
+        // The favourites (S2): one collapsible block behind the rule that
+        // closes the list above. No favourite, no rule and no block — an
+        // empty section is not drawn, and theirs is no exception.
+        let folded = self.folded(FAVOURITES_BLOCK, false);
+        let mut rows = vec![Row {
             label: String::new(),
             fact: String::new(),
             kind: RowKind::Rule,
-        });
-        rows.push(Row {
-            label: "favourites".to_owned(),
-            fact: String::new(),
-            kind: RowKind::Header {
-                title: "favourites".to_owned(),
-            },
-        });
-        for favorite in &self.store.favorite {
-            rows.push(Row {
-                label: favorite_label(favorite),
-                fact: String::new(),
-                kind: RowKind::FavoriteStation {
-                    favorite: favorite.clone(),
-                },
-            });
+        }];
+        rows.push(block_row(
+            "favourites".to_owned(),
+            String::from(FAVOURITES_BLOCK),
+            folded,
+            self.store.favorite.len(),
+            "favourite",
+            "favourites",
+        ));
+        if !folded {
+            for favorite in &self.store.favorite {
+                rows.push(Row {
+                    label: favorite_label(favorite),
+                    fact: String::new(),
+                    kind: RowKind::FavoriteStation {
+                        favorite: favorite.clone(),
+                    },
+                });
+            }
         }
         rows
     }
@@ -1909,10 +2104,10 @@ impl RadioView {
             };
             draw_empty(frame, list_area, message, theme.dim);
         } else {
-            // The rule and the headers take no number: the numbering counts
-            // only the rows a person can act on (S5, #22) — and, since issue
-            // #68, not the cliamp live row, which stands above the songs
-            // unnumbered so the songs keep counting from one.
+            // The rule takes no number, and neither do the rows that label
+            // what stands under them: the cliamp live row (issue #68) and,
+            // since the collapsible blocks (S1), the block rows — the rows
+            // beneath keep counting from one, and folding leaves no gap.
             let numbered = visible.iter().filter(|row| row.kind.numbered()).count();
             // The playing marker matches on the station key (S15, #32): the
             // same station reached through a favourite, the store or the
@@ -1930,49 +2125,45 @@ impl RadioView {
             let mut number = 0usize;
             let rows: Vec<ListItem<'static>> = visible
                 .iter()
-                .map(|row| match &row.kind {
-                    RowKind::Rule => ListItem::new(Line::styled(
-                        "·".repeat(usize::from(list_area.width)),
-                        Style::new().fg(theme.dim),
-                    )),
-                    RowKind::Header { title } => ListItem::new(Line::styled(
-                        title.clone(),
-                        Style::new().fg(theme.text).bold(),
-                    )),
-                    _ => {
-                        let number = if row.kind.numbered() {
-                            number += 1;
-                            Some(number)
-                        } else {
-                            None
-                        };
-                        let mark = match &playing {
-                            Some((key, state))
-                                if self.marks_playing_stream(&row.kind, key.as_str()) =>
-                            {
-                                match state {
-                                    PlayState::Playing => RowMark::Playing,
-                                    _ if matches!(row.kind, RowKind::CliampSong { .. }) => {
-                                        RowMark::None
-                                    }
-                                    _ => RowMark::Stopped,
-                                }
-                            }
-                            _ => RowMark::None,
-                        };
-                        ListItem::new(list_row(
-                            ListRow {
-                                mark,
-                                number,
-                                digits: digits(numbered),
-                                name: row.label.clone(),
-                                note: String::new(),
-                                fact: row.fact.clone(),
-                            },
-                            list_area.width,
-                            theme,
-                        ))
+                .map(|row| {
+                    if let RowKind::Rule = &row.kind {
+                        return ListItem::new(Line::styled(
+                            "·".repeat(usize::from(list_area.width)),
+                            Style::new().fg(theme.dim),
+                        ));
                     }
+                    let number = if row.kind.numbered() {
+                        number += 1;
+                        Some(number)
+                    } else {
+                        None
+                    };
+                    let mark = match &playing {
+                        Some((key, state))
+                            if self.marks_playing_stream(&row.kind, key.as_str()) =>
+                        {
+                            match state {
+                                PlayState::Playing => RowMark::Playing,
+                                _ if matches!(row.kind, RowKind::CliampSong { .. }) => {
+                                    RowMark::None
+                                }
+                                _ => RowMark::Stopped,
+                            }
+                        }
+                        _ => RowMark::None,
+                    };
+                    ListItem::new(list_row(
+                        ListRow {
+                            mark,
+                            number,
+                            digits: digits(numbered),
+                            name: row.label.clone(),
+                            note: String::new(),
+                            fact: row.fact.clone(),
+                        },
+                        list_area.width,
+                        theme,
+                    ))
                 })
                 .collect();
             let list = List::new(rows)
@@ -2104,6 +2295,25 @@ fn favorite_label(favorite: &Favorite) -> String {
         &tail(Some(&favorite.codec), &favorite.countrycode),
     )
 }
+
+/// The collapsible block row of one block (S1): the icon first — `▸` while
+/// the block is folded, `▾` while it is expanded — then a space, then the
+/// title. Its fact is the block's own row count in the block's own wording,
+/// through the same [`plural`] the place headers use: a folded block must
+/// say what it hides (`220 regions`, `3 favourites`, `2 pinned`).
+fn block_row(title: String, key: String, folded: bool, count: usize, one: &str, many: &str) -> Row {
+    Row {
+        label: format!("{} {title}", if folded { "▸" } else { "▾" }),
+        fact: plural(count, one, many),
+        kind: RowKind::Block { title, folded, key },
+    }
+}
+
+/// The top's favourites block, as the fold memory names it (S2).
+const FAVOURITES_BLOCK: &str = "top|favourites";
+
+/// The top's pinned block, as the fold memory names it (S2).
+const PINNED_BLOCK: &str = "top|pinned";
 
 /// Fuzzy-ish matching: every character of the needle appears in the
 /// haystack, in order — `ger` finds `★ Germany`, `nv` finds `Nova`.

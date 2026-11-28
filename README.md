@@ -107,7 +107,7 @@ handful — and `?` opens the full, filterable list inside velo.
 | `j` / `k`, `g` / `G` | Move down / up, first / last row |
 | `enter`, `esc` | Open or play from the selection; back one level |
 | `1` `2` `3` `4` | Library view: artists, albums, tracks, genres |
-| `/` | Fuzzy search the library; in radio, search stations by name |
+| `/` | Fuzzy search the library; in radio, filter the country and tag indexes, search stations by name elsewhere |
 | `space` | Pause / resume |
 | `←` / `→` | Seek 5 s; with `shift`, 30 s |
 | `:` | Jump to a position: `70%`, `1:20` or `90` |

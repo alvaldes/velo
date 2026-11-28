@@ -380,9 +380,14 @@ fn cliamp_false_hides_the_section_and_leaves_the_directory_alone() {
         labels.contains(&"Browse all countries".to_owned()),
         "the directory's sections are untouched, got: {labels:?}"
     );
-    assert!(
-        labels.contains(&"Norway (near you)".to_owned()),
-        "the rest of the top is untouched, got: {labels:?}"
+    // The near-you row is not a top row any more (S2): it lives inside the
+    // countries list it belongs to.
+    view.open_place(Place::Countries);
+    let labels = view.labels();
+    assert_eq!(
+        labels.first().map(String::as_str),
+        Some("Norway (near you)"),
+        "the near-you row opens the countries list as its first row, got: {labels:?}"
     );
 }
 

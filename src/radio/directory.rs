@@ -5,8 +5,10 @@
 //! re-derives them:
 //!
 //! - [`loadable_stations`] keeps the listed stations whose `url_resolved`
-//!   is an absolute `http(s)` URL — the only thing a stream can open — and
-//!   caps the list at [`STATION_CAP`], what at most loads per place.
+//!   is an absolute `http(s)` URL — the only thing a stream can open. It
+//!   cuts no count: a place loads every station the directory lists for it,
+//!   page by page (S1, the author's report), so a country with thousands
+//!   keeps them all.
 //! - [`is_playable_codec`] is the one symphonia seam: the accepted codec
 //!   set comes from the codecs actually compiled into symphonia, never a
 //!   hardcoded list, so a later symphonia bump (e.g. enabling opus) widens
@@ -21,18 +23,14 @@
 
 use crate::radio::client::Station;
 
-/// At most this many stations load per place, replacing the queue.
-pub const STATION_CAP: usize = 200;
-
-/// Keeps the stations that can load: an absolute `http(s)` `url_resolved`
-/// and nothing past [`STATION_CAP`]. Order is preserved, so the directory's
-/// own ranking survives the filter.
+/// Keeps the stations that can load: an absolute `http(s)` `url_resolved`,
+/// and every one of them. Order is preserved, so the directory's own ranking
+/// survives the filter; the count is the loader's business, never a cut here.
 #[must_use]
 pub fn loadable_stations(stations: Vec<Station>) -> Vec<Station> {
     stations
         .into_iter()
         .filter(|station| absolute_http(&station.url_resolved))
-        .take(STATION_CAP)
         .collect()
 }
 

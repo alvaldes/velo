@@ -11,9 +11,9 @@
 //! Loading is lazy, not eager: opening the view makes zero requests. The
 //! country index loads when `Browse all countries` is entered, the tag
 //! index when `Browse genres & tags` is entered, a place's stations when
-//! the place is opened — capped at [`crate::radio::directory::STATION_CAP`]
-//! through [`loadable_stations`] — and `Ctrl+R` re-requests only what the
-//! place on screen needs. The stations that belong to no country (S4) are
+//! the place is opened — every page the directory has for it, appended
+//! while they land and filtered by [`loadable_stations`] (S1) — and
+//! `Ctrl+R` re-requests only what the place on screen needs. The stations that belong to no country (S4) are
 //! the user's own data, so that place never requests anything. The home
 //! country's state index
 //! (`/states/<home>/`, T6d) loads beside the country index, for the home
@@ -39,6 +39,12 @@ use crate::radio::client::{
     self, Client, Country, HttpTransport, Order, State, Station, StationSearch, Tag, Transport,
 };
 use crate::radio::directory::loadable_stations;
+
+/// How many pages one station walk may ask for (S1): a stop-cock for a
+/// directory that answers the same page for ever. At
+/// [`client::PAGE_LIMIT`] rows a page that is 200 000 stations, far past
+/// anything one place lists.
+const MAX_PAGES: usize = 400;
 use crate::radio::store::RadioStore;
 use crate::ui::radio::{Place, RadioView};
 
@@ -104,14 +110,29 @@ enum Outcome {
     States(Result<Vec<State>, client::Error>),
     /// The `/tags` index.
     Tags(Result<Vec<Tag>, client::Error>),
-    /// The stations of one place, capped by [`loadable_stations`]. The
-    /// answer carries the whole [`Place`] it was asked for (S9): it is
-    /// cached under that place and renders only in exactly that place.
-    Stations {
-        /// The place the search was for, so a stale answer is dropped.
+    /// One page of one place's stations, already through
+    /// [`loadable_stations`] (S1). The page carries the whole [`Place`] it
+    /// was asked for (S9): it renders only in exactly that place, and it is
+    /// cached only once [`Outcome::StationsDone`] says the pages are in.
+    StationsPage {
+        /// The place the search was for, so a stale page is dropped.
         place: Place,
-        /// The search's answer.
-        result: Result<Vec<Station>, client::Error>,
+        /// This page's stations.
+        stations: Vec<Station>,
+    },
+    /// Every page of one place is in: the wait ends and the cache keeps the
+    /// whole list.
+    StationsDone {
+        /// The place the pages belong to.
+        place: Place,
+    },
+    /// A page failed and the walk stopped there (S1): one status line says
+    /// why, and the pages already listed stay listed.
+    StationsFailed {
+        /// The place the pages belong to.
+        place: Place,
+        /// What the directory answered.
+        error: client::Error,
     },
     /// The cliamp channels: `GET /stations` (issue #48, S2).
     CliampStations(Result<Vec<Channel>, client::Error>),
@@ -249,6 +270,10 @@ pub struct RadioData<T> {
     /// whose songs never answered lets the entry ask again (see
     /// [`Self::request`]).
     polled_place: Option<Place>,
+    /// The pages of the station walk in flight, with the place they belong
+    /// to (S1): the cache is written from here when the walk ends, so a list
+    /// is only ever cached whole — or, after a failed page, as far as it got.
+    pages: Option<(Place, Vec<Station>)>,
     /// The request in flight, its answer still to be polled.
     pending: Option<Receiver<Outcome>>,
     /// The status-line message waiting to be taken.
@@ -257,8 +282,8 @@ pub struct RadioData<T> {
 
 impl<T: Transport + Send + Sync + 'static> RadioData<T> {
     /// A wired radio over the given transport, store file and the country
-    /// the locale yields (S5) — computed by the caller, usually
-    /// [`crate::radio::country::detect`]. Both clients — the directory's
+    /// the machine yields (S5) — computed by the caller, usually
+    /// [`crate::radio::country::system`]. Both clients — the directory's
     /// and the cliamp service's (issue #48) — are built over the one
     /// transport. Loading the store here reads one small file and never
     /// touches the network; a corrupt file becomes the first status-line
@@ -307,6 +332,7 @@ impl<T: Transport + Send + Sync + 'static> RadioData<T> {
             cliamp_songs: None,
             cliamp_enabled: true,
             polled_place: None,
+            pages: None,
             pending: None,
             message,
         }
@@ -348,12 +374,20 @@ impl<T: Transport + Send + Sync + 'static> RadioData<T> {
             // request that runs forever (the indexing rule).
             Err(TryRecvError::Disconnected) => {
                 self.pending = None;
+                self.pages = None;
                 self.message = Some("the radio request stopped without an answer".to_owned());
                 // The error is the wait's end too (S10).
                 view.set_loading(None);
                 return;
             }
         };
+        // A station page is one message of a stream: the request is still in
+        // flight, so the waiting fact stays and the pages after it land the
+        // same way. Every other outcome ends its request.
+        if let Outcome::StationsPage { place, stations } = outcome {
+            self.take_page(place, stations, view);
+            return;
+        }
         self.pending = None;
         // An answer or an error landed: the waiting fact goes away with
         // the request (S10).
@@ -380,17 +414,37 @@ impl<T: Transport + Send + Sync + 'static> RadioData<T> {
                 }
                 Err(error) => self.message = Some(format!("velo: {error}")),
             },
-            Outcome::Stations { place, result } => match result {
-                Ok(stations) => {
-                    // The cache keeps the answer under its own place; the
-                    // view takes it only when it still stands there (S9).
-                    if view.place() == &place {
-                        view.set_catalog(place.clone(), stations.clone());
-                    }
-                    self.catalog = Some((place, stations));
+            Outcome::StationsDone { place } => {
+                // The pages are all in: the cache keeps the whole list under
+                // its own place, and the view takes it when it still stands
+                // there (S9) — a return mid-flight must not leave it short.
+                let stations = self
+                    .pages
+                    .take()
+                    .map_or_else(Vec::new, |(_, stations)| stations);
+                if view.place() == &place && view.catalog_place() != Some(&place) {
+                    view.set_catalog(place.clone(), stations.clone());
                 }
-                Err(error) => self.message = Some(format!("velo: {error}")),
-            },
+                self.catalog = Some((place, stations));
+            }
+            Outcome::StationsFailed { place, error } => {
+                // The walk stopped at this page (S1): the rows already
+                // listed stay, one line says why, and the partial answer is
+                // kept so leaving and returning shows those same rows.
+                if let Some((held, stations)) = self.pages.take() {
+                    if view.place() == &held && view.catalog_place() != Some(&held) {
+                        view.set_catalog(held.clone(), stations.clone());
+                    }
+                    self.catalog = Some((held, stations));
+                }
+                let _ = place;
+                self.message = Some(format!("velo: {error}"));
+            }
+            // Taken before this match: a page is one message of a stream,
+            // never the end of its request.
+            Outcome::StationsPage { .. } => {
+                unreachable!("a station page is taken before the outcome match")
+            }
             Outcome::CliampStations(result) => match result {
                 Ok(channels) => {
                     self.cliamp_channels.clone_from(&channels);
@@ -544,19 +598,81 @@ impl<T: Transport + Send + Sync + 'static> RadioData<T> {
         }
     }
 
-    /// Starts the station search of one place on the worker thread. The
-    /// answer goes through [`loadable_stations`], which caps it at 200 and
-    /// drops the rows without a stream URL.
+    /// Starts the station search of one place on the worker thread: every
+    /// page the directory has for it (S1).
+    ///
+    /// The walk asks for [`client::PAGE_LIMIT`] rows at a time and advances
+    /// `offset` by **what the directory sent**, not by what survived
+    /// [`loadable_stations`]: a page of rows without a stream URL is a page
+    /// still walked, never one re-asked. It ends on an empty page, on a page
+    /// whose first station repeats the previous page's (a mirror that ignored
+    /// `offset` would otherwise loop for ever), or after [`MAX_PAGES`] — and
+    /// at one page for [`Order::Random`], where an offset over a fresh
+    /// shuffle repeats rows. Each page lands in the list as it arrives; the
+    /// cache keeps the answer whole when the walk ends.
     fn spawn_stations(&mut self, place: Place, order: Order) {
         self.requested = Some(place.clone());
+        self.pages = Some((place.clone(), Vec::new()));
         let client = Arc::clone(self.client.as_ref().expect("a client is present"));
         let search = station_search(&place, order);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let result = client.search_stations(&search).map(loadable_stations);
-            let _ = sender.send(Outcome::Stations { place, result });
+            let mut offset = 0;
+            let mut previous: Option<String> = None;
+            for _ in 0..MAX_PAGES {
+                let page = match client.search_stations(&StationSearch {
+                    offset,
+                    ..search.clone()
+                }) {
+                    Ok(page) => page,
+                    Err(error) => {
+                        let _ = sender.send(Outcome::StationsFailed { place, error });
+                        return;
+                    }
+                };
+                let Some(first) = page.first().map(|station| station.url_resolved.clone()) else {
+                    // Nothing more to walk: the pages are in.
+                    break;
+                };
+                if previous.as_deref() == Some(first.as_str()) {
+                    break;
+                }
+                previous = Some(first);
+                offset += u32::try_from(page.len()).unwrap_or(u32::MAX);
+                let stations = loadable_stations(page);
+                // Every row of this page was unplayable: nothing to show,
+                // but the walk goes on from where the directory left it.
+                if !stations.is_empty()
+                    && sender
+                        .send(Outcome::StationsPage {
+                            place: place.clone(),
+                            stations,
+                        })
+                        .is_err()
+                {
+                    // Nobody is listening: the view moved on.
+                    return;
+                }
+                if order == Order::Random {
+                    break;
+                }
+            }
+            let _ = sender.send(Outcome::StationsDone { place });
         });
         self.pending = Some(receiver);
+    }
+
+    /// One page into the place it belongs to, and into the answer being
+    /// collected (S1). A page is appended only where it was asked for; the
+    /// first page of a place opens its slot, and the rest grow it.
+    fn take_page(&mut self, place: Place, stations: Vec<Station>, view: &mut RadioView) {
+        if view.place() == &place {
+            view.append_catalog(place.clone(), stations.clone());
+        }
+        match &mut self.pages {
+            Some((held, pages)) if held == &place => pages.extend(stations),
+            _ => self.pages = Some((place, stations)),
+        }
     }
 
     /// Starts one cliamp channel's songs request on the worker thread
@@ -635,8 +751,9 @@ impl<T: Transport + Send + Sync + 'static> RadioData<T> {
 
 impl<T: Transport + Send + Sync + 'static> RadioWire for RadioData<T> {
     fn view(&self) -> RadioView {
-        // The stored country decides the row: a code is the near-you row,
-        // `none` declined it, `None` was never asked (S5).
+        // The stored country decides the countries list's first row (S2):
+        // a code is the near-you row, `none` declined it, `None` was never
+        // asked (S5).
         let own_country = self.store.country.clone().filter(|code| code != "none");
         let mut view = RadioView::new(
             self.store.clone(),
@@ -651,7 +768,9 @@ impl<T: Transport + Send + Sync + 'static> RadioWire for RadioData<T> {
             view.ask_country(self.detected.clone());
         }
         // The regions of the home country, once their index is fetched
-        // (T6d): rows beside the places at the top.
+        // The regions of the home country, once their index is fetched
+        // (T6d): they render inside the home country's own place, above
+        // its stations (S2).
         if !self.states.is_empty() {
             view.set_states(self.states.clone());
         }
@@ -713,7 +832,7 @@ impl RadioData<HttpTransport> {
         Self::new(
             HttpTransport::new().ok(),
             store_path,
-            crate::radio::country::detect(|key| std::env::var(key).ok()),
+            crate::radio::country::system(),
         )
         .with_host(host)
         .with_cliamp(cliamp)
