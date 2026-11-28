@@ -1797,6 +1797,30 @@ fn f_on_the_live_row_writes_the_stream_into_radio_toml() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A field the service does not know arrives as `-`, and the store keeps
+/// what it knows: the marked song says `Tide`, never `Tide · -`.
+#[test]
+fn a_songs_unknown_album_is_not_stored_as_a_placeholder() {
+    let dir = marks_dir("song-mark-unknown");
+    let config = dir.join("config.toml");
+    let mut app = App::new(Vec::new());
+    app.set_config_file(Some(config.clone()));
+    shell(&mut app, KeyCode::Char('R'));
+    let mut songs = songs();
+    for song in &mut songs {
+        song.album = String::from("-");
+    }
+    app.show_radio_cliamp_songs(channel_place(), songs);
+
+    shell(&mut app, KeyCode::Char('f'));
+    let saved = std::fs::read_to_string(dir.join("library.toml")).expect("the toggle wrote it");
+    assert!(
+        saved.contains("artist = \"Tide\"") && !saved.contains("album = \"-\""),
+        "the placeholder is not copied in, got:\n{saved}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `f` on a cliamp song marks it as a track: a `[[favorite]]` whose path is
 /// the song's URL (its identity everywhere, cliamp S3) and whose metadata is
 /// what the service knows, written to `library.toml` at once — and a second

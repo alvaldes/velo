@@ -2022,10 +2022,19 @@ impl RadioView {
             Place::CliampChannel { name, .. } => (format!("Radio › {name}"), "song", "songs"),
             Place::NoCountry => ("Radio › my stations".to_owned(), "station", "stations"),
         };
+        // The count names what the place lists. At the top the sections are
+        // the rows a person enters; the favourites below the rule are their
+        // own block and are not sections, so they do not count as one (the
+        // author's report: `Radio [8 sections]` said 8 over 4 sections and 4
+        // favourites).
         let counted = self
             .visible_rows()
             .iter()
             .filter(|row| row.kind.numbered())
+            .filter(|row| {
+                !matches!(self.place, Place::Top)
+                    || !matches!(row.kind, RowKind::FavoriteStation { .. })
+            })
             .count();
         let count = if matches!(self.place, Place::CliampChannel { .. })
             && self.cliamp_songs_place.as_ref() != Some(&self.place)

@@ -2726,6 +2726,14 @@ impl<'lib> App<'lib> {
         }
     }
 
+    /// Stands one status line without a player behind it (update-notice S1):
+    /// tests only, so the footer's notice can be proved to share the row
+    /// with a message instead of hiding under one.
+    #[doc(hidden)]
+    pub fn set_status(&mut self, line: &str) {
+        line.clone_into(&mut self.status);
+    }
+
     /// The newer version a finished check found, with the leading `v` off
     /// (issue #69); `None` when nothing has been found yet.
     #[must_use]
@@ -2778,11 +2786,9 @@ impl<'lib> App<'lib> {
         if let crate::update::CheckOutcome::Tag(tag) = outcome
             && crate::update::newer_version(crate::update::RUNNING_VERSION, &tag)
         {
-            self.status = format!(
-                "velo {} is available — you have {}",
-                crate::update::display_version(&tag),
-                crate::update::RUNNING_VERSION
-            );
+            // The news is the footer's, not a passing status line (update-
+            // notice S2): `draw_footer` stands the notice while the answer
+            // holds, and the settings card names the version too.
             self.update_latest = Some(tag);
         }
     }
@@ -7826,21 +7832,53 @@ impl<'lib> App<'lib> {
         ])
         .areas(area);
 
-        let status = if self.search.is_some() {
+        let (status_text, status_style) = if self.search.is_some() {
             // The query itself, over the transport line, so the user sees what
             // they are typing while the body lists the results.
-            Line::styled(
+            (
                 format!("/{}", self.search_query()),
                 Style::new().fg(self.theme.accent),
             )
         } else if self.status.is_empty() {
             // The clock and the volume live in the now-playing block.
-            Line::default()
+            (String::new(), Style::new())
         } else {
-            Line::styled(self.status.clone(), Style::new().fg(self.theme.accent))
+            (self.status.clone(), Style::new().fg(self.theme.accent))
         };
-        if !status.spans.is_empty() {
-            frame.render_widget(Paragraph::new(status), status_row);
+        // The update notice (update-notice S1): the footer's news, standing
+        // right-aligned while a newer version holds, so a passing message
+        // never hides it. The status keeps its room: when the line cannot
+        // hold both the notice is dropped, never truncated, and the settings
+        // card still names the version.
+        let notice = self.update_latest.as_deref().map(|latest| {
+            format!(
+                "new update available velo v{}",
+                crate::update::display_version(latest)
+            )
+        });
+        let width = usize::from(status_row.width);
+        let shown = status_text.chars().count();
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if !status_text.is_empty() {
+            spans.push(Span::styled(status_text, status_style));
+        }
+        if let Some(notice) = notice {
+            let needed = notice.chars().count();
+            let fits = if shown == 0 {
+                needed <= width
+            } else {
+                shown + 1 + needed <= width
+            };
+            if fits {
+                spans.push(Span::raw(" ".repeat(width - shown - needed)));
+                spans.push(Span::styled(
+                    notice,
+                    Style::new().fg(self.theme.accent).bold(),
+                ));
+            }
+        }
+        if !spans.is_empty() {
+            frame.render_widget(Paragraph::new(Line::from(spans)), status_row);
         }
 
         let hints = self.footer_hints();
@@ -10344,7 +10382,10 @@ enum RowMark {
 /// absent, never an empty string. Both `f` marks go through here, so the
 /// entries keep one shape in `library.toml`.
 fn saved_favorite(path: String, artist: &str, album: &str, title: &str) -> crate::saved::Favorite {
-    let known = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+    // `-` is the service's own placeholder for a field it does not know (a
+    // cliamp song with no album arrives that way): the store keeps what it
+    // knows, so the row reads `Artist` rather than `Artist · -`.
+    let known = |text: &str| (!text.is_empty() && text != "-").then(|| text.to_owned());
     crate::saved::Favorite {
         path,
         artist: known(artist),

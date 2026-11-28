@@ -337,6 +337,40 @@ fn with_no_favourites_there_is_no_rule_and_no_block() {
     );
 }
 
+/// The top's header counts the sections a person enters, not the favourites
+/// below the rule (the author's report: `Radio [8 sections]` over 4 sections
+/// and 4 favourites).
+#[test]
+fn the_top_header_counts_sections_and_not_the_favourites() {
+    use velo::ui::ratatui::Terminal;
+    use velo::ui::ratatui::backend::TestBackend;
+
+    // The fixture: four sections (`Browse all countries`, the `pinned`
+    // block, `Browse genres & tags`, `My stations`) and one favourite.
+    let view = view();
+    let mut terminal = Terminal::new(TestBackend::new(80, 30)).expect("a test terminal");
+    terminal
+        .draw(|frame| view.render(frame, frame.area(), &Theme::default()))
+        .expect("the frame draws");
+    let buffer = terminal.backend().buffer();
+    let screen: String = (0..30)
+        .map(|y| {
+            (0..80)
+                .map(move |x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let header = screen
+        .lines()
+        .find(|line| line.contains("Radio"))
+        .expect("the header line is drawn");
+    assert!(
+        header.contains("[4 sections]"),
+        "the favourite row is not a section, got: {header}"
+    );
+}
+
 #[test]
 fn j_k_g_and_g_never_rest_on_the_rule() {
     let mut view = view();

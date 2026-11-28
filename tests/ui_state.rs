@@ -3873,11 +3873,13 @@ fn the_version_row_names_the_running_version_and_a_newer_one() {
     assert_eq!(app.update_latest(), Some("9.9.9"));
 }
 
-/// The tick turns the check's one answer into one status line and the
-/// settings row (issue #69): a newer version is said once, a failed check
-/// is silence, and a tag that is not a newer version says nothing.
+/// The tick turns the check's one answer into the version the screens name
+/// (issue #69, revised by update-notice S2): the news lives in the footer's
+/// notice and the settings row, never in a status line a later message would
+/// overwrite. A failed check is silence, and a tag that is not a newer
+/// version says nothing.
 #[test]
-fn the_tick_says_a_newer_version_once_and_a_failure_never() {
+fn the_tick_learns_a_newer_version_once_and_a_failure_never() {
     use velo::update::CheckOutcome;
 
     // A newer tag: one status line, the row learns it, and the handle is
@@ -3887,15 +3889,24 @@ fn the_tick_says_a_newer_version_once_and_a_failure_never() {
     app.set_update_check(check);
     sender.send(CheckOutcome::Tag("v9.9.9".to_owned())).unwrap();
     app.tick();
+    assert_eq!(app.update_latest(), Some("9.9.9"), "the answer is kept");
     assert!(
-        app.status().contains("9.9.9"),
-        "the status line names the newer version: {}",
-        app.status()
+        app.version_setting_value().contains("9.9.9"),
+        "the version row names the newer one: {}",
+        app.version_setting_value()
     );
-    assert_eq!(app.update_latest(), Some("9.9.9"));
-    let said = app.status().to_owned();
+    assert_eq!(
+        app.status(),
+        "",
+        "no status line: the footer's notice carries it (update-notice S2)"
+    );
+    let said = app.update_latest().map(str::to_owned);
     app.tick();
-    assert_eq!(app.status(), said, "the check is one-shot");
+    assert_eq!(
+        app.update_latest().map(str::to_owned),
+        said,
+        "the check is one-shot"
+    );
 
     // A failed check is silence: no error line, nothing stored.
     let mut app = app_with_three_tracks();
@@ -3932,6 +3943,89 @@ fn recorded_last_check(config: &Path) -> Option<u64> {
     Some(line)
 }
 
+/// The footer at a chosen size, for the width rule the notice lives under.
+fn screen_of_size(app: &App<'_>, width: u16, height: u16) -> String {
+    let mut terminal = velo::ui::ratatui::Terminal::new(
+        velo::ui::ratatui::backend::TestBackend::new(width, height),
+    )
+    .unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|y| {
+            (0..width)
+                .map(move |x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The footer's news (update-notice S1): the newer version stands on the
+/// status row while the answer holds, with nothing else said.
+#[test]
+fn the_footer_stands_the_update_notice_with_no_status() {
+    let mut app = app_with_three_tracks();
+    app.show_update_latest(Some("v9.9.9".to_owned()));
+    let screen = screen_of(&app);
+    assert!(
+        screen.contains("new update available velo v9.9.9"),
+        "the footer names the newer version, got: {screen}"
+    );
+}
+
+/// A message and the news share the row: the message on the left, the
+/// notice right-aligned, neither hiding the other (update-notice S1).
+#[test]
+fn a_status_message_and_the_notice_share_the_row() {
+    let mut app = app_with_three_tracks();
+    app.set_status("velo: opening Nova…");
+    app.show_update_latest(Some("v9.9.9".to_owned()));
+    let screen = screen_of(&app);
+    assert!(
+        screen.contains("velo: opening Nova…"),
+        "the message keeps its place, got: {screen}"
+    );
+    assert!(
+        screen.contains("new update available velo v9.9.9"),
+        "the notice stands beside it, got: {screen}"
+    );
+}
+
+/// Nothing newer, nothing to say: a failed check, an older tag, or no check
+/// at all leave the footer as it was.
+#[test]
+fn a_check_that_finds_nothing_leaves_the_footer_alone() {
+    let mut app = app_with_three_tracks();
+    let (check, sender) = velo::update::UpdateCheck::loopback();
+    app.set_update_check(check);
+    sender.send(velo::update::CheckOutcome::Failed).unwrap();
+    app.tick();
+    let screen = screen_of(&app);
+    assert!(
+        !screen.contains("new update available"),
+        "a failed check says nothing, got: {screen}"
+    );
+}
+
+/// A footer too narrow for both keeps the message and drops the notice
+/// rather than truncating either (update-notice S1).
+#[test]
+fn a_narrow_footer_drops_the_notice_and_keeps_the_message() {
+    let mut app = app_with_three_tracks();
+    app.set_status("velo: opening Nova…");
+    app.show_update_latest(Some("v9.9.9".to_owned()));
+    let screen = screen_of_size(&app, 34, 24);
+    assert!(
+        screen.contains("velo: opening Nova…"),
+        "the message survives a narrow footer, got: {screen}"
+    );
+    assert!(
+        !screen.contains("new update available"),
+        "the notice is dropped, never truncated, got: {screen}"
+    );
+}
+
 /// The tick, not the check's worker thread, owns the `[update] last_check`
 /// write (issue #69): the worker does the network only and hands back its
 /// answer, so no two threads ever read-modify-write the config file. When
@@ -3952,10 +4046,10 @@ fn the_tick_records_the_last_check_when_the_outcome_arrives() {
         .send(velo::update::CheckOutcome::Tag("v9.9.9".to_owned()))
         .unwrap();
     app.tick();
-    assert!(
-        app.status().contains("9.9.9"),
-        "the status line still says the newer version: {}",
-        app.status()
+    assert_eq!(
+        app.update_latest(),
+        Some("9.9.9"),
+        "the newer version is still learned"
     );
     let recorded = recorded_last_check(&config).expect("the tick recorded last_check");
     assert!(
@@ -4107,7 +4201,7 @@ fn enter_on_the_version_row_checks_now_even_when_the_config_says_never() {
     // The answer lands through the same tick the automatic check's does:
     // the status line, the row, and the refreshed timestamp — written by
     // the loop side, never by the worker.
-    tick_until(&mut app, |app| app.status().contains("9.9.9"));
+    tick_until(&mut app, |app| app.update_latest().is_some());
     assert_eq!(app.update_latest(), Some("9.9.9"));
     assert!(
         app.version_setting_value().contains("9.9.9 available"),
