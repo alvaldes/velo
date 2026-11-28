@@ -25,7 +25,7 @@ Verbatim: "esto desde dentro de radio (4. Mexico › regions 220 regions) debe d
 ir dentro de (2. Browse all countries) como el primer elemento y que diga near
 you." Chosen shape, verbatim: "Near you abre el país: regiones arriba y
 estaciones debajo". So: the top keeps `cliamp radio`, `Browse all countries`,
-`Stations without a country`, `Browse genres & tags` and the favourites — no
+`Browse genres & tags`, `my stations` and the favourites — no
 near-you row and no region rows of its own (T6d's placement, revised twice:
 L24 put them at the top, L36 gave them a section row, this puts them where the
 countries are). Inside `Radio › countries` the first row is
@@ -74,7 +74,7 @@ Tests: `every_page_of_a_place_lands_and_only_unplayable_rows_are_dropped` (1 200
 
 **L3** — **T2 closed.** The home country left the top for the countries list, and the regions moved into the country place.
 
-- `top_rows` is a section list again: cliamp, `Browse all countries`, the `Use my location` question, the pins, `Stations without a country`, `Browse genres & tags`, then the favourites.
+- `top_rows` is a section list again: `My stations`, cliamp, `Browse all countries`, the `Use my location` question, the pins, `Browse genres & tags`, then the favourites.
 - `Place::Countries` opens with `<country> (near you)` (`RowKind::NearYou`, fact = the region count once the states index answered). `Place::Regions` and `RowKind::BrowseRegions` are deleted; the regions render inside `Place::Country` for the home country only: `regions` header, the region rows, `stations` header, the stations. Any other country lists stations alone.
 - **Two decisions taken while implementing**: `states_answered` is a flag on the view, because "the index answered with nothing" is not the same fact as "it was never fetched" (the row says `0 regions` only when the empty index really answered); and `open_place` now calls `clamp()`, so entering the country place lands the cursor on its first region instead of on the `regions` header — `back` already did this, `open_place` did not, and the header made it visible. The favourites-only list that opens on the rule is untouched: it is built, not opened.
 
@@ -88,3 +88,9 @@ Tests: the three region tests walk in through `Browse all countries` → `Norway
 Tests: `slash_in_the_country_index_filters_and_asks_nothing`, `enter_on_a_filtered_country_row_still_opens_that_country`, `slash_in_the_tag_index_filters_and_asks_nothing`, and — the preserved path — `slash_in_a_country_place_still_searches_stations_by_name`.
 
 `./scripts/check.sh` green (fmt, clippy `-D warnings`, full suite: **1 367 tests, 0 failed**).
+
+**L5** — **author report: the no-country section keeps its place but changes its name and its rank.** Verbatim: "dejarlo como esta pero quizas cambiarle el nombre a my stations en el numero 4. en vez del 3." So the row is `my stations` — the block belongs to the person, not to the directory's filing — and it sits last of the sections, below `Browse genres & tags`, which takes the third row. The place's header follows (`Radio › my stations`); what it holds does not change: the hand-added `[[station]]` tables and the favourites saved without a `countrycode`, still the only surface the hand-added ones have, and still never a directory request.
+
+The other half of the report is a decision, not a change: the countries index stays as it is — no grouping by letter, no folds there.
+
+**L6** — **author report: the order of the sections, verbatim**: "mejor en este orden: 1. My Stations 2. Cliamp Radio 3. Browse all countries 4. Browse genres & tags". The row moves from last to first and is spelled `My stations`, like the other section rows (`Browse all countries`). It is the one list nobody else wrote, so it stands above what the services offer; cliamp, the countries index and the tag index follow in the order the author named them, the `Use my location` question stays under the countries row, the pins stay above the tags, and the favourites keep the bottom behind their rule.
