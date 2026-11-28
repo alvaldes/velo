@@ -58,6 +58,23 @@ fn open_recently_played(app: &mut App<'static>) {
     assert_eq!(press(app, KeyCode::Enter), Action::None);
 }
 
+/// The header names the parent (S2): the screen the `Recently played`
+/// source opened says `Recently played`, and counts the history's entries
+/// in their own noun — never `Files`, and never another screen's name.
+#[test]
+fn the_recently_played_screen_header_names_the_parent_and_its_own_count() {
+    let dir = temp_dir("header");
+    let mut app = app_with_history(&dir, HISTORY);
+    open_recently_played(&mut app);
+
+    let now = screen(&app);
+    assert!(
+        now.contains("▸─ Recently played  [2 entries]"),
+        "the header names the screen and its count, got:\n{now}"
+    );
+    assert!(!now.contains("▸─ Files"), "never `Files`, got:\n{now}");
+}
+
 /// What the screen shows, as one string.
 fn screen(app: &App) -> String {
     let mut terminal = Terminal::new(TestBackend::new(90, 12)).expect("a test terminal");

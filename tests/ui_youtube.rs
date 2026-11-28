@@ -198,8 +198,8 @@ fn opening_the_row_without_the_tool_says_how_to_install_it_and_stays() {
         "YouTube",
         "Local library",
         "Recently played",
-        "Favourites",
         "Playlists",
+        "Favourites",
     ] {
         assert!(
             screen.contains(row),

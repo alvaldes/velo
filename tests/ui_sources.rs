@@ -66,17 +66,17 @@ fn the_sources_screen_renders_its_header_and_all_six_rows() {
         "YouTube",
         "Local library",
         "Recently played",
-        "Favourites",
         "Playlists",
+        "Favourites",
     ] {
         assert!(screen.contains(row), "the row is on screen, got:\n{screen}");
     }
 }
 
-/// S1, S2: the first screen lists what velo can play, with the cursor
-/// already on the first row, `Radio`. `YouTube` (issue #70) is the second
-/// row, directly beside Radio; `Favourites` (issue #7) and `Playlists`
-/// (issue #4) are last; `Local library` is one `j` from the top.
+/// S1: the sources are listed in the author's order — `Radio`, `YouTube`,
+/// `Local library`, `Recently played`, then the saved store's two, `Playlists`
+/// before `Favourites`. `YouTube` (issue #70) is the second row, directly
+/// beside Radio; `Local library` is one `j` from the top.
 #[test]
 fn the_sources_screen_names_the_sources_with_the_cursor_on_the_first() {
     let mut app = app();
@@ -90,8 +90,8 @@ fn the_sources_screen_names_the_sources_with_the_cursor_on_the_first() {
             "YouTube",
             "Local library",
             "Recently played",
-            "Favourites",
-            "Playlists"
+            "Playlists",
+            "Favourites"
         ]
     );
     assert_eq!(

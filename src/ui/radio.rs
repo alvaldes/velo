@@ -41,6 +41,7 @@ use crate::radio::client::{Country, Order, State, Station, Tag};
 use crate::radio::directory::{is_playable_codec, is_playable_station, refusal, refusal_for};
 use crate::radio::store::{Favorite, Pinned, RadioStore, Toggled, station_key};
 
+use super::blocks::{self, Folds};
 use super::plural;
 use super::rowtext::{listeners, listening, live, note, starred, station_label, tail};
 use super::theme::Theme;
@@ -198,7 +199,7 @@ pub enum RowKind {
     BrowseCountries,
     /// `Browse genres & tags`.
     BrowseTags,
-    /// `Stations without a country`: the place holding the stations that
+    /// `my stations`: the place holding the user's own stations that
     /// belong to no country (S4). It opens [`Place::NoCountry`].
     BrowseNoCountry,
     /// `Use my location`: the country question, shown while the store has
@@ -479,10 +480,10 @@ pub struct RadioView {
     favourite_songs: Vec<String>,
     /// The fold of every collapsible block seen this session, keyed per
     /// block and per place (radio-folds, S2): folding Mexico's regions says
-    /// nothing about another country's. A key the map does not hold answers
-    /// the block's own default; the map itself is the view's, never the
-    /// store's — folding is never written to disk.
-    folds: std::collections::HashMap<String, bool>,
+    /// nothing about another country's. A key the memory does not hold
+    /// answers the block's own default; the memory itself is the view's,
+    /// never the store's — folding is never written to disk.
+    folds: Folds,
 }
 
 impl RadioView {
@@ -526,7 +527,7 @@ impl RadioView {
             cliamp_songs: Vec::new(),
             cliamp_songs_place: None,
             favourite_songs: Vec::new(),
-            folds: std::collections::HashMap::new(),
+            folds: Folds::default(),
         }
     }
 
@@ -1096,17 +1097,18 @@ impl RadioView {
     }
 
     /// Whether the block of `key` sits folded, answering the block's own
-    /// default when this session never touched it (S2).
+    /// default when this session never touched it (S2). The shared memory
+    /// (S4) owns the fold: the view only reads it through here.
     fn folded(&self, key: &str, folded_by_default: bool) -> bool {
-        self.folds.get(key).copied().unwrap_or(folded_by_default)
+        self.folds.folded(key, folded_by_default)
     }
 
     /// Flips the fold of the block `key` names opposite its current state,
     /// and clamps the cursor to a selectable row of what is left (S3). The
-    /// fold is the session's only: it lands in the view's map, never in
-    /// the store, and never on disk.
+    /// fold is the session's only: it lands in the view's shared memory,
+    /// never in the store, and never on disk.
     fn toggle_fold(&mut self, key: String, folded: bool) {
-        self.folds.insert(key, !folded);
+        self.folds.toggle(key, folded);
         self.clamp();
     }
 
@@ -1801,6 +1803,25 @@ impl RadioView {
     /// directly, in the order the layout fixed.
     fn top_rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
+        // The user's own stations first (S4): the hand-added `[[station]]`
+        // tables and the favourites saved without a `countrycode` — the
+        // author's order, `my stations` above everything the services offer,
+        // because it is the one list nobody else wrote. One `enter` away and
+        // never a directory request.
+        let without_country = self.store.station.len()
+            + self
+                .store
+                .favorite
+                .iter()
+                .filter(|favorite| favorite.countrycode.is_empty())
+                .count();
+        if without_country > 0 {
+            rows.push(Row {
+                label: "My stations".to_owned(),
+                fact: plural(without_country, "station", "stations"),
+                kind: RowKind::BrowseNoCountry,
+            });
+        }
         // The cliamp section (issue #48, S1): `1. cliamp radio`, first,
         // above the directory's sections, shown unless the config hides
         // it. Like the browse rows, it shows before its content loads —
@@ -1868,23 +1889,6 @@ impl RadioView {
                     });
                 }
             }
-        }
-        // The stations that belong to no country (S4): the user's own
-        // hand-added stations and the favourites saved without a
-        // `countrycode`, one `enter` away and never a directory request.
-        let without_country = self.store.station.len()
-            + self
-                .store
-                .favorite
-                .iter()
-                .filter(|favorite| favorite.countrycode.is_empty())
-                .count();
-        if without_country > 0 {
-            rows.push(Row {
-                label: "Stations without a country".to_owned(),
-                fact: plural(without_country, "station", "stations"),
-                kind: RowKind::BrowseNoCountry,
-            });
         }
         if self.browse_rows || !self.tags.is_empty() {
             let fact = if self.tags.is_empty() {
@@ -2016,11 +2020,7 @@ impl RadioView {
             Place::Search { name } => (format!("Radio › search “{name}”"), "station", "stations"),
             Place::Cliamp => ("Radio › cliamp".to_owned(), "channel", "channels"),
             Place::CliampChannel { name, .. } => (format!("Radio › {name}"), "song", "songs"),
-            Place::NoCountry => (
-                "Radio › stations without a country".to_owned(),
-                "station",
-                "stations",
-            ),
+            Place::NoCountry => ("Radio › my stations".to_owned(), "station", "stations"),
         };
         let counted = self
             .visible_rows()
@@ -2299,12 +2299,13 @@ fn favorite_label(favorite: &Favorite) -> String {
 /// The collapsible block row of one block (S1): the icon first — `▸` while
 /// the block is folded, `▾` while it is expanded — then a space, then the
 /// title. Its fact is the block's own row count in the block's own wording,
-/// through the same [`plural`] the place headers use: a folded block must
-/// say what it hides (`220 regions`, `3 favourites`, `2 pinned`).
+/// through the shared block module (S4) the favourites screen reads too:
+/// a folded block must say what it hides (`220 regions`, `3 favourites`,
+/// `2 pinned`).
 fn block_row(title: String, key: String, folded: bool, count: usize, one: &str, many: &str) -> Row {
     Row {
-        label: format!("{} {title}", if folded { "▸" } else { "▾" }),
-        fact: plural(count, one, many),
+        label: blocks::label(folded, &title),
+        fact: blocks::fact(count, one, many),
         kind: RowKind::Block { title, folded, key },
     }
 }

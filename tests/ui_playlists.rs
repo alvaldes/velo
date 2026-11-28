@@ -1,6 +1,7 @@
 //! The `Playlists` source and its write verbs (issue #4): a named playlist
 //! outlives the process in `library.toml`'s `[[playlist]]` table, `Sources`
-//! gains a `Playlists` row last, and the queue is saved as one with `S`,
+//! gains a `Playlists` row in the author's order — after `Recently played`,
+//! before `Favourites` — and the queue is saved as one with `S`,
 //! tracks appended with `S` from a library row, reordered with `J`/`K`
 //! inside its track list, deleted with `d` and renamed with `e` from the
 //! names list.
@@ -154,19 +155,22 @@ fn screen(app: &App) -> String {
         .collect()
 }
 
-/// Opens the `Playlists` source: the last row of the first screen.
+/// Opens the `Playlists` source: the last row but `Favourites`, the store's
+/// own two closing the screen (S1).
 fn open_playlists_source(app: &mut App<'_>) {
     app.open_sources();
     press(app, KeyCode::Char('G'));
+    press(app, KeyCode::Char('k')); // up off `Favourites`, onto `Playlists`
     press(app, KeyCode::Enter);
 }
 
 // ---- S2: the source and its lists -------------------------------------------
 
-/// `Sources` gains `Playlists`, LAST — after `Favourites`, with Radio leading the
-/// list and Local library second (the author's order).
+/// `Sources` lists its rows in the author's order (S1): `Playlists` after
+/// `Recently played` and before `Favourites`, with Radio leading the list and
+/// `Local library` third.
 #[test]
-fn playlists_is_the_last_source_after_favourites() {
+fn playlists_sits_before_favourites_and_radio_leads_the_list() {
     let temp = TempLibrary::new("source");
     let mut app = app(&temp);
     app.open_sources();
@@ -178,13 +182,41 @@ fn playlists_is_the_last_source_after_favourites() {
             "YouTube",
             "Local library",
             "Recently played",
-            "Favourites",
-            "Playlists"
+            "Playlists",
+            "Favourites"
         ],
-        "Playlists is last"
+        "Playlists before Favourites, Radio first"
     );
     press(&mut app, KeyCode::Char('G'));
-    assert_eq!(app.sources_selected(), 5, "G lands on Playlists");
+    press(&mut app, KeyCode::Char('k'));
+    assert_eq!(
+        app.sources_selected(),
+        4,
+        "Playlists is the penultimate row"
+    );
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.level(), Some(Level::Playlists));
+
+    let _ = fs::remove_dir_all(&temp.root);
+}
+
+/// The header names the parent (S2): the screen the `Playlists` source
+/// opened says `Playlists`, and counts in the nouns its rows use — never
+/// `Files`, and never another screen's name.
+#[test]
+fn the_playlists_screen_header_names_the_parent_and_its_own_count() {
+    let temp = TempLibrary::new("header");
+    temp.seed_playlist("Noche", &["a.wav", "b.wav"]);
+    temp.seed_playlist("Dia", &["c.wav"]);
+    let mut app = app(&temp);
+
+    open_playlists_source(&mut app);
+    let now = screen(&app);
+    assert!(
+        now.contains("▸─ Playlists  [2 playlists]"),
+        "the header names the screen and its count, got:\n{now}"
+    );
+    assert!(!now.contains("▸─ Files"), "never `Files`, got:\n{now}");
 
     let _ = fs::remove_dir_all(&temp.root);
 }

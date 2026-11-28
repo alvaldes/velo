@@ -1,8 +1,8 @@
 //! The `Favourites` source (issue #7, S2–S4): `f` on a library track row
 //! marks it and again unmarks it, a marked track shows `★` before its title
-//! in every library list, and `Sources` gains a `Favourites` row — last, so
-//! `j` from the top still lands on `Radio` — that lists the marked tracks
-//! playable and queueable like any other track list.
+//! in every library list, and `Sources` gains a `Favourites` row — last, per
+//! the author's order — that lists the marked tracks playable and queueable
+//! like any other track list.
 //!
 //! The library is produced with a real index over a temp folder (the same
 //! shape `tests/ui_render.rs` uses), because the marked row's identity is its
@@ -11,7 +11,7 @@
 //! `tests/ui_recent.rs` does.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lofty::config::WriteOptions;
 use lofty::prelude::*;
@@ -353,12 +353,12 @@ fn an_unmarked_track_shows_no_star() {
 
 // ---- S4: the list ------------------------------------------------------------
 
-/// `Sources` gains `Favourites` after `Recently played`, and `Playlists`
-/// (issue #4) is the row after it. Radio leads the list, `YouTube`
+/// `Sources` lists its rows in the author's order (S1): `Favourites` is the
+/// last row and `Playlists` the one before it. Radio leads the list, `YouTube`
 /// (issue #70) is the row directly beside it, and Local library is the next
-/// one (the author's order).
+/// one.
 #[test]
-fn favourites_sits_before_playlists_and_radio_leads_the_list() {
+fn favourites_is_the_last_source_and_radio_leads_the_list() {
     let temp = TempLibrary::new("sources");
     let mut app = app(&temp);
     app.open_sources();
@@ -370,10 +370,10 @@ fn favourites_sits_before_playlists_and_radio_leads_the_list() {
             "YouTube",
             "Local library",
             "Recently played",
-            "Favourites",
-            "Playlists"
+            "Playlists",
+            "Favourites"
         ],
-        "Playlists is last, Favourites before it"
+        "Favourites is last, Playlists before it"
     );
     press(&mut app, KeyCode::Char('j'));
     assert_eq!(
@@ -381,6 +381,31 @@ fn favourites_sits_before_playlists_and_radio_leads_the_list() {
         1,
         "the first j lands on YouTube, directly after Radio"
     );
+
+    let _ = fs::remove_dir_all(&temp.root);
+}
+
+/// The header names the parent (S2): the screen the `Favourites` source
+/// opened says `Favourites`, and counts the store's marks in their own
+/// noun — never `Files`, and never another screen's name.
+#[test]
+fn the_favourites_screen_header_names_the_parent_and_its_own_count() {
+    let temp = TempLibrary::new("header");
+    temp.write_wav("Tide/2019 - Harbor/01 - Nightfall.wav");
+    temp.index();
+    let mut app = app(&temp);
+    press(&mut app, KeyCode::Char('3'));
+    mark(&mut app);
+    app.open_sources();
+    press(&mut app, KeyCode::Char('G')); // the last row: Favourites
+    press(&mut app, KeyCode::Enter);
+
+    let now = screen(&app);
+    assert!(
+        now.contains("▸─ Favourites  [1 favourite]"),
+        "the header names the screen and its count, got:\n{now}"
+    );
+    assert!(!now.contains("▸─ Files"), "never `Files`, got:\n{now}");
 
     let _ = fs::remove_dir_all(&temp.root);
 }
@@ -401,8 +426,7 @@ fn opening_favourites_lists_the_marked_tracks() {
     press(&mut app, KeyCode::Char('3'));
     mark(&mut app);
     app.open_sources();
-    press(&mut app, KeyCode::Char('G')); // the last row: Playlists
-    press(&mut app, KeyCode::Char('k')); // up onto Favourites
+    press(&mut app, KeyCode::Char('G')); // the last row: Favourites
     press(&mut app, KeyCode::Enter);
 
     assert_eq!(app.view(), View::Library);
@@ -441,9 +465,9 @@ fn enter_plays_and_a_queues_a_favourite_row() {
     press(&mut app, KeyCode::Char('3'));
     mark(&mut app);
     app.open_sources();
-    press(&mut app, KeyCode::Char('G'));
-    press(&mut app, KeyCode::Char('k')); // up onto Favourites
+    press(&mut app, KeyCode::Char('G')); // the last row: Favourites
     press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('j')); // down off the block, onto its first row
 
     assert_eq!(
         app.on_key(key(KeyCode::Enter)),
@@ -475,8 +499,7 @@ fn esc_returns_to_sources() {
     press(&mut app, KeyCode::Char('3'));
     mark(&mut app);
     app.open_sources();
-    press(&mut app, KeyCode::Char('G'));
-    press(&mut app, KeyCode::Char('k')); // up onto Favourites
+    press(&mut app, KeyCode::Char('G')); // the last row: Favourites
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.level(), Some(Level::Favourites));
 
@@ -497,8 +520,7 @@ fn an_empty_store_opens_an_empty_list_that_says_so() {
     let temp = TempLibrary::new("empty");
     let mut app = app(&temp);
     app.open_sources();
-    press(&mut app, KeyCode::Char('G'));
-    press(&mut app, KeyCode::Char('k')); // up onto Favourites
+    press(&mut app, KeyCode::Char('G')); // the last row: Favourites
     press(&mut app, KeyCode::Enter);
 
     assert_eq!(app.level(), Some(Level::Favourites));
@@ -526,8 +548,7 @@ fn the_list_reads_the_store_anew_every_time_it_opens() {
     press(&mut app, KeyCode::Char('j'));
     mark(&mut app); // 02
     app.open_sources();
-    press(&mut app, KeyCode::Char('G'));
-    press(&mut app, KeyCode::Char('k')); // up onto Favourites
+    press(&mut app, KeyCode::Char('G')); // the last row: Favourites
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.favourite_rows().len(), 2);
 
@@ -542,8 +563,7 @@ fn the_list_reads_the_store_anew_every_time_it_opens() {
     assert_eq!(app.selected(), 0);
     mark(&mut app); // unmark 01
     app.open_sources();
-    press(&mut app, KeyCode::Char('G'));
-    press(&mut app, KeyCode::Char('k')); // up onto Favourites
+    press(&mut app, KeyCode::Char('G')); // the last row: Favourites
     press(&mut app, KeyCode::Enter);
 
     assert_eq!(
@@ -568,8 +588,7 @@ fn the_favourites_list_shows_no_library_tabs_and_ignores_the_library_keys() {
     let temp = TempLibrary::new("tabs");
     let mut app = app(&temp);
     app.open_sources();
-    press(&mut app, KeyCode::Char('G')); // the last row: Playlists
-    press(&mut app, KeyCode::Char('k')); // up onto Favourites
+    press(&mut app, KeyCode::Char('G')); // the last row: Favourites
     press(&mut app, KeyCode::Enter);
 
     let before = screen(&app);
@@ -584,4 +603,352 @@ fn the_favourites_list_shows_no_library_tabs_and_ignores_the_library_keys() {
         !after.contains("genres"),
         "the library keys do nothing here, got:\n{after}"
     );
+}
+
+// ---- S3: the two kinds behind collapsible blocks ----------------------------
+
+/// Writes `library.toml` beside the config file before the app is built, the
+/// way a session's store would already stand: any mix of local paths and
+/// `http(s)` addresses in one [[favorite]] list.
+fn seed_store(temp: &TempLibrary, body: &str) {
+    fs::create_dir_all(temp.store_file().parent().unwrap()).unwrap();
+    fs::write(temp.store_file(), body).unwrap();
+}
+
+/// A store with two library tracks and one radio mark, the kinds mixed in
+/// the file the way asking marks them.
+fn library_and_radio_store(temp: &TempLibrary) -> App<'static> {
+    seed_store(
+        temp,
+        concat!(
+            "[[favorite]]\n",
+            "path = \"/music/Tide/01 - Nightfall.wav\"\n",
+            "artist = \"Tide\"\n",
+            "album = \"Harbor\"\n",
+            "title = \"Nightfall\"\n",
+            "\n",
+            "[[favorite]]\n",
+            "path = \"/music/Tide/02 - Later.wav\"\n",
+            "title = \"Later\"\n",
+            "\n",
+            "[[favorite]]\n",
+            "path = \"https://stream.example.org/live\"\n",
+            "title = \"Dawn\"\n",
+        ),
+    );
+    let mut app = App::browse(None);
+    app.set_config_file(Some(temp.config_file()));
+    app.open_favourites_source();
+    app
+}
+
+/// Opens the `Favourites` source the way the user does: `G` onto the last
+/// row and `enter`, after a walk under the library ways.
+trait OpenFavourites {
+    fn open_favourites_source(&mut self);
+}
+
+impl OpenFavourites for App<'static> {
+    fn open_favourites_source(&mut self) {
+        self.open_sources();
+        press(self, KeyCode::Char('G'));
+        press(self, KeyCode::Enter);
+    }
+}
+
+#[test]
+fn the_favourites_screen_splits_library_and_radio_behind_two_collapsible_blocks() {
+    let temp = TempLibrary::new("blocks");
+    let app = library_and_radio_store(&temp);
+
+    let now = screen(&app);
+    assert!(
+        now.contains("▸─ Favourites  [3 favourites]"),
+        "the header counts the store's marks, got:\n{now}"
+    );
+    assert!(
+        now.contains("▾ library") && now.contains("▾ radio"),
+        "both blocks are drawn open, got:\n{now}"
+    );
+    // The blocks' facts (S4) speak the places' wording — a library
+    // favourite is a track, a radio one a station — the same way the
+    // radio's blocks say their counts, and now the two screens read alike.
+    assert!(
+        now.contains("2 tracks") && now.contains("1 station"),
+        "each block says its own count in the place's wording, got:\n{now}"
+    );
+    assert!(
+        now.find("▾ library").unwrap() < now.find("▾ radio").unwrap(),
+        "the library block leads, the radio one follows, got:\n{now}"
+    );
+    // The rows sit under their own block, never mixed, and the numbering
+    // runs over the visible rows the way the screen always numbered its
+    // rows — armless folds leave no gap, the radio's own rule.
+    assert!(
+        now.contains("1. ★ Nightfall") && now.contains("2. ★ Later") && now.contains("3. ★ Dawn"),
+        "each row is numbered over the visible rows, got:\n{now}"
+    );
+}
+
+/// `enter` and `space` fold and unfold the block the cursor rests on, the
+/// cursor staying on the fold's row; a fold leaves a gap nowhere else and
+/// hides exactly its own rows.
+#[test]
+fn enter_folds_the_block_and_space_folds_it_back_with_the_cursor_resting_on_the_row() {
+    let temp = TempLibrary::new("fold");
+    let mut app = library_and_radio_store(&temp);
+
+    // The cursor opened the screen resting on the first block row:
+    // `enter` on it folds the block instead of opening its first row.
+    press(&mut app, KeyCode::Enter);
+    let now = screen(&app);
+    assert!(
+        now.contains("▸ library") && !now.contains("▾ library"),
+        "enter folded the library block, got:\n{now}"
+    );
+    assert!(
+        !now.contains("★ Nightfall") && !now.contains("★ Later"),
+        "the folded block hides its rows, got:\n{now}"
+    );
+    assert!(
+        now.contains("▾ radio") && now.contains("1. ★ Dawn"),
+        "the radio block stands open and its rows keep counting from one, got:\n{now}"
+    );
+
+    // `space` unfolds it again, and the cursor never left the block row:
+    // a second `space` folds it once more, `enter` opens it a second time.
+    press(&mut app, KeyCode::Char(' '));
+    assert!(screen(&app).contains("▾ library"), "space unfolds it again");
+    press(&mut app, KeyCode::Char(' '));
+    assert!(screen(&app).contains("▸ library"), "and folds it once more");
+    press(&mut app, KeyCode::Enter);
+    let now = screen(&app);
+    assert!(
+        now.contains("▾ library") && now.contains("1. ★ Nightfall"),
+        "enter unfolds a folded block too, got:\n{now}"
+    );
+
+    // And the radio block is its own fold: three `j` press from the
+    // library block land on its row, and `enter` folds it.
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('j')); // the radio block row
+    let _ = press(&mut app, KeyCode::Enter);
+    let now = screen(&app);
+    assert!(
+        now.contains("▸ radio") && !now.contains("★ Dawn"),
+        "the radio block folds the same way, got:\n{now}"
+    );
+    assert!(
+        now.contains("★ Nightfall"),
+        "the library rows were never touched, got:\n{now}"
+    );
+}
+
+/// On a favourite row the keys keep what they always did: `enter` plays
+/// from the store's row (the visible index never becomes the stream's)
+/// and `a` on a block row queues nothing.
+#[test]
+fn the_rows_of_a_block_play_and_queue_like_the_list_always_did() {
+    let temp = TempLibrary::new("rows-unchanged");
+    let mut app = library_and_radio_store(&temp);
+
+    // `a` on the block row queues nothing, and the block stays open.
+    press(&mut app, KeyCode::Char('a'));
+    assert_eq!(app.queue(), [] as [Entry; 0], "a block row queues nothing");
+    assert!(
+        !screen(&app).contains("▸ library"),
+        "`a` did not fold the block"
+    );
+
+    press(&mut app, KeyCode::Char('j')); // onto ★ Nightfall
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        Action::Play { from: 0 },
+        "enter plays from the store's row (asserted, not applied)"
+    );
+    press(&mut app, KeyCode::Char('a'));
+    assert_eq!(
+        app.queue(),
+        [Entry::File(PathBuf::from("/music/Tide/01 - Nightfall.wav"))],
+        "`a` appends the store's path, verbatim"
+    );
+
+    // And the radio block's row queues its address the same way: three
+    // `j` press land on ★ Dawn.
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('a'));
+    assert_eq!(
+        app.queue().last().map(|entry| entry.as_path()),
+        Some(Some(Path::new("https://stream.example.org/live"))),
+        "the radio rows queue their URL, the way a favourite of the radio's always did"
+    );
+}
+
+/// A kind with no favourites draws no block at all, and one kind alone
+/// leaves just one block; a store with neither still says the screen is
+/// empty.
+#[test]
+fn a_block_with_no_rows_is_not_drawn_and_one_kind_alone_is_one_block() {
+    let temp = TempLibrary::new("one-kind");
+    seed_store(
+        &temp,
+        "[[favorite]]\npath = \"https://stream.example.org/live\"\ntitle = \"Dawn\"\n",
+    );
+    let mut app = App::browse(None);
+    app.set_config_file(Some(temp.config_file()));
+    app.open_favourites_source();
+
+    let now = screen(&app);
+    assert!(
+        now.contains("▾ radio"),
+        "the one kind is one block, got:\n{now}"
+    );
+    assert!(
+        !now.contains("library"),
+        "an empty kind draws no block, got:\n{now}"
+    );
+
+    let _ = fs::remove_dir_all(&temp.root);
+}
+
+/// The two blocks keep to themselves across verbs that touch the store:
+/// `f` on nothing has changed nothing here, and an `esc` walk still leaves
+/// the screen the way the source opened it.
+#[test]
+fn the_screen_walks_out_the_way_it_walked_in() {
+    let temp = TempLibrary::new("walk");
+    let mut app = library_and_radio_store(&temp);
+
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.view(), View::Sources);
+    assert_eq!(
+        app.level(),
+        Some(Level::Artists),
+        "the library's top of its view is kept"
+    );
+
+    let _ = fs::remove_dir_all(&temp.root);
+}
+
+// ---- S4: typed rows over the shared fold memory -----------------------------
+
+/// A store with the radio's mark first and the library's favourites after:
+/// the store's list never matches the visible one, so every key action has
+/// to read the index the row itself carries (S4), never a visible-row one.
+fn radio_first_store(temp: &TempLibrary) -> App<'static> {
+    seed_store(
+        temp,
+        concat!(
+            "[[favorite]]\n",
+            "path = \"https://stream.example.org/live\"\n",
+            "title = \"Dawn\"\n",
+            "\n",
+            "[[favorite]]\n",
+            "path = \"/music/Tide/01 - Nightfall.wav\"\n",
+            "artist = \"Tide\"\n",
+            "album = \"Harbor\"\n",
+            "title = \"Nightfall\"\n",
+            "\n",
+            "[[favorite]]\n",
+            "path = \"/music/Tide/02 - Later.wav\"\n",
+            "title = \"Later\"\n",
+        ),
+    );
+    let mut app = App::browse(None);
+    app.set_config_file(Some(temp.config_file()));
+    app.open_favourites_source();
+    app
+}
+
+/// The cursor walks the typed rows as they are: block rows and track rows
+/// in one list (S4). The rows' keys read the store's index each row
+/// carries — a folded-and-reopened block never moves what its rows play
+/// and queue, and the store's first favourite stays the store's first even
+/// when it is the screen's last visible track.
+#[test]
+fn after_a_fold_the_cursor_walks_the_rows_and_the_keys_reach_the_store() {
+    let temp = TempLibrary::new("typed-rows");
+    let mut app = radio_first_store(&temp);
+
+    // The screen opens on the library block row; `enter` folds it and the
+    // cursor stays there: the block keeps its place above the radio one.
+    press(&mut app, KeyCode::Enter);
+    let now = screen(&app);
+    assert!(
+        now.contains("▸ library") && !now.contains("★ Nightfall"),
+        "the library block folds its rows away, got:\n{now}"
+    );
+    assert!(
+        now.contains("▾ radio") && now.contains("1. ★ Dawn"),
+        "the radio block stands open, its rows counting from one, got:\n{now}"
+    );
+
+    // One `j` lands on the radio block row, the next on ★ Dawn — the
+    // store's first favourite (index 0), though it is the screen's only
+    // visible track. `enter` plays from the store's row, never from the
+    // row's place on screen, and `a` queues the store's own path.
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        Action::Play { from: 0 },
+        "enter plays the store's entry the row carried"
+    );
+    press(&mut app, KeyCode::Char('a'));
+    assert_eq!(
+        app.queue().last().map(|entry| entry.as_path()),
+        Some(Some(Path::new("https://stream.example.org/live"))),
+        "`a` queues the store's own path"
+    );
+
+    // Back up onto the library block row (`k`, `k`) and unfold it: the
+    // blocks read the places' wording through the shared fact, and the
+    // first row under the reopened block still plays the store's own
+    // entry.
+    press(&mut app, KeyCode::Char('k'));
+    press(&mut app, KeyCode::Char('k'));
+    press(&mut app, KeyCode::Char(' '));
+    let now = screen(&app);
+    assert!(
+        now.contains("▾ library") && now.contains("2 tracks") && now.contains("1 station"),
+        "the reopened block reads the place's wording, got:\n{now}"
+    );
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        Action::Play { from: 1 },
+        "a row under a folded-and-reopened block still plays the store's own entry"
+    );
+
+    let _ = fs::remove_dir_all(&temp.root);
+}
+
+/// The favourites' fold memory is the session's own place in the shared
+/// mechanism (S4, the radio's rule S2): folding the library block, walking
+/// out and back in keeps the fold — never a persisted one, and the stars
+/// re-read from the store as it stands.
+#[test]
+fn the_folds_are_session_memory_and_the_screen_reopens_as_it_stood() {
+    let temp = TempLibrary::new("memory-placed");
+    let mut app = radio_first_store(&temp);
+
+    // Fold the library block, walk out, walk in again: the fold never
+    // leaves the screen's session.
+    press(&mut app, KeyCode::Enter); // fold the library block
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.view(), View::Sources);
+    app.open_sources();
+    press(&mut app, KeyCode::Char('G'));
+    press(&mut app, KeyCode::Enter);
+
+    assert!(
+        screen(&app).contains("▸ library"),
+        "the fold is remembered for the session, got:\n{}",
+        screen(&app)
+    );
+
+    let _ = fs::remove_dir_all(&temp.root);
 }

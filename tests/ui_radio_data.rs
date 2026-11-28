@@ -1426,7 +1426,7 @@ fn the_no_country_section_never_requests_the_directory() {
     let section = view
         .labels()
         .iter()
-        .position(|label| label == "Stations without a country")
+        .position(|label| label == "My stations")
         .expect("the no-country section is listed");
     for _ in 0..section {
         press(&mut view, KeyCode::Char('j'));

@@ -124,6 +124,30 @@ fn press(view: &mut RadioView, code: KeyCode) -> RadioOutcome {
     view.key(KeyEvent::from(code))
 }
 
+/// Land the cursor on a known top-level row: `g` to the first row, then
+/// `j` until the cursor's label answers, failing loudly if the walk never
+/// arrives. The tests walk to a row by its label, never by counting `j`
+/// presses against the sections' order.
+fn onto(view: &mut RadioView, label: &str) {
+    press(view, KeyCode::Char('g'));
+    let limit = view.labels().len();
+    let mut steps = 0;
+    while view.labels().get(view.cursor()).map(String::as_str) != Some(label) {
+        steps += 1;
+        assert!(
+            steps <= limit,
+            "the walk never landed on {label:?}, got {:?}",
+            view.labels()[view.cursor()]
+        );
+        press(view, KeyCode::Char('j'));
+    }
+    assert_eq!(
+        view.labels()[view.cursor()],
+        label,
+        "the cursor rests on the row it walked to"
+    );
+}
+
 // ---- the section list ------------------------------------------------------
 
 #[test]
@@ -132,17 +156,18 @@ fn the_sections_appear_in_order_only_when_they_have_content() {
     assert_eq!(
         view.labels(),
         [
+            "My stations",
             "Browse all countries",
             "▾ pinned",
             "★ Germany",
-            "Stations without a country",
             "Browse genres & tags",
             "", // the dotted rule that closes the sections above
             "▾ favourites",
             "★ Jazz One [MP3] · NO",
         ],
-        "the sections come first, the pinned block holds the pins, and the \
-         collapsible favourites close the list (S5, #22, S2), got: {:?}",
+        "my stations first, then the services' sections in the author's \
+         order, the pinned block holds the pins, and the collapsible \
+         favourites close the list (S4, S5, #22, S2), got: {:?}",
         view.labels()
     );
 
@@ -203,6 +228,7 @@ fn the_cursor_wraps_at_both_ends_skipping_the_rule() {
 #[test]
 fn a_places_station_list_wraps_at_both_ends() {
     let mut view = view();
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // Browse all countries
     press(&mut view, KeyCode::Char('j')); // past the near-you row: Norway
     press(&mut view, KeyCode::Char('j')); // onto Germany
@@ -316,10 +342,7 @@ fn j_k_g_and_g_never_rest_on_the_rule() {
     let mut view = view();
     // Down from the last normal row lands on the first favourite, never on
     // the rule between them.
-    for _ in 0..4 {
-        press(&mut view, KeyCode::Char('j')); // onto Browse genres & tags
-    }
-    assert_eq!(view.labels()[view.cursor()], "Browse genres & tags");
+    onto(&mut view, "Browse genres & tags");
     press(&mut view, KeyCode::Char('j'));
     assert_eq!(
         view.labels()[view.cursor()],
@@ -430,7 +453,7 @@ fn enter_f_and_a_on_the_rule_change_nothing_and_a_block_row_toggles() {
     // A block row is a control: the cursor rests on it, enter and space
     // toggle it, and f, a and i mark nothing.
     let mut block_view = view();
-    press(&mut block_view, KeyCode::Char('j')); // onto the pinned block
+    onto(&mut block_view, "▾ pinned"); // the walk rests on the block row
     assert_eq!(
         block_view.labels()[block_view.cursor()],
         "▾ pinned",
@@ -441,9 +464,9 @@ fn enter_f_and_a_on_the_rule_change_nothing_and_a_block_row_toggles() {
         "a block row is rest-able and actable"
     );
     press(&mut block_view, KeyCode::Enter);
-    assert_eq!(block_view.labels()[1], "▸ pinned", "enter folds the block");
+    assert_eq!(block_view.labels()[2], "▸ pinned", "enter folds the block");
     press(&mut block_view, KeyCode::Char(' '));
-    assert_eq!(block_view.labels()[1], "▾ pinned", "space unfolds it again");
+    assert_eq!(block_view.labels()[2], "▾ pinned", "space unfolds it again");
     press(&mut block_view, KeyCode::Char('f'));
     assert!(
         block_view.store().is_pinned("DE", ""),
@@ -688,14 +711,14 @@ fn the_pinned_block_holds_the_pins_and_folds() {
     );
 
     // Folding hides the pins; the rows that stay keep their numbering.
-    press(&mut view, KeyCode::Char('j')); // onto the pinned block
+    onto(&mut view, "▾ pinned");
     press(&mut view, KeyCode::Enter); // fold
     assert_eq!(
         view.labels(),
         [
+            "My stations",
             "Browse all countries",
             "▸ pinned",
-            "Stations without a country",
             "Browse genres & tags",
             "", // the dotted rule, display only
             "▾ favourites",
@@ -743,10 +766,10 @@ fn the_favourites_block_folds_and_never_hides_the_rule() {
     assert_eq!(
         labels,
         [
+            "My stations",
             "Browse all countries",
             "▾ pinned",
             "★ Germany",
-            "Stations without a country",
             "Browse genres & tags",
             "", // the rule stays, opened or folded
             "▸ favourites",
@@ -791,11 +814,12 @@ fn a_pin_row_still_opens_its_place_while_the_block_stands_open() {
 #[test]
 fn enter_on_a_country_opens_its_stations() {
     let mut view = view();
-    press(&mut view, KeyCode::Enter); // Browse all countries
+    onto(&mut view, "Browse all countries");
+    press(&mut view, KeyCode::Enter); // the country index
     assert_eq!(
         view.place(),
         &Place::Countries,
-        "the first section opens the country index"
+        "the countries row opens the country index"
     );
     assert_eq!(
         view.labels(),
@@ -845,6 +869,7 @@ fn enter_on_a_country_opens_its_stations() {
 #[test]
 fn back_returns_one_level_then_closes() {
     let mut view = view();
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // into the country index
     press(&mut view, KeyCode::Enter); // into Norway
     assert!(matches!(view.place(), Place::Country { .. }));
@@ -877,6 +902,7 @@ fn the_top_lists_sections_only_never_station_rows() {
 #[test]
 fn back_from_a_place_leaves_no_station_rows_behind() {
     let mut view = view();
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // country index
     press(&mut view, KeyCode::Enter); // Norway, the index's first row
     view.set_catalog(norway(), catalog()); // the answer lands for Norway
@@ -906,6 +932,7 @@ fn back_from_a_place_leaves_no_station_rows_behind() {
 #[test]
 fn a_second_place_shows_nothing_from_the_first_before_its_own_answer() {
     let mut view = view();
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // country index
     press(&mut view, KeyCode::Enter); // Norway
     view.set_catalog(norway(), catalog()); // Norway's answer lands
@@ -917,6 +944,7 @@ fn a_second_place_shows_nothing_from_the_first_before_its_own_answer() {
 
     view.back();
     view.back();
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // country index
     press(&mut view, KeyCode::Char('j')); // past the near-you row: Norway
     press(&mut view, KeyCode::Char('j')); // onto Germany
@@ -938,6 +966,7 @@ fn a_second_place_shows_nothing_from_the_first_before_its_own_answer() {
 #[test]
 fn an_empty_waiting_place_says_it_is_loading_until_the_answer_lands() {
     let mut view = view();
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // country index
     press(&mut view, KeyCode::Enter); // Norway, no answer yet
     assert!(
@@ -992,6 +1021,7 @@ fn an_empty_waiting_place_says_it_is_loading_until_the_answer_lands() {
 #[test]
 fn a_place_with_rows_keeps_them_while_its_request_is_in_flight() {
     let mut view = view();
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // country index
     press(&mut view, KeyCode::Enter); // Norway
     view.set_catalog(norway(), catalog()); // the answer is in
@@ -1100,6 +1130,7 @@ fn shift_f_filters_the_focused_list_and_clearing_restores_it() {
 #[test]
 fn the_filter_belongs_to_the_focused_list_alone() {
     let mut view = view();
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // country index
     press(&mut view, KeyCode::Char('F'));
     for character in "or".chars() {
@@ -1334,6 +1365,7 @@ fn a_favourite_in_the_catalog_is_starred_with_the_space_and_the_catalog_bracket(
 #[test]
 fn f_on_a_place_pins_it_and_f_on_a_pinned_place_unpins_it() {
     let mut view = view();
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // country index
     press(&mut view, KeyCode::Char('f')); // Norway
     assert!(
@@ -1351,10 +1383,7 @@ fn f_on_a_place_pins_it_and_f_on_a_pinned_place_unpins_it() {
     // The pinned row sits inside the pinned block: its block row first,
     // then the other pin, then the new one. f on it takes the pin off
     // again.
-    press(&mut view, KeyCode::Char('j'));
-    press(&mut view, KeyCode::Char('j'));
-    press(&mut view, KeyCode::Char('j'));
-    assert_eq!(view.labels()[view.cursor()], "★ Norway");
+    onto(&mut view, "★ Norway");
     press(&mut view, KeyCode::Char('f'));
     assert!(
         !view.store().is_pinned("NO", ""),
@@ -1445,6 +1474,7 @@ fn n_opens_the_country_index_from_anywhere() {
 #[test]
 fn enter_and_a_on_an_unplayable_station_never_queue() {
     let mut view = view();
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // country index
     press(&mut view, KeyCode::Enter); // Norway
     view.set_catalog(norway(), catalog());
@@ -1476,6 +1506,7 @@ fn enter_and_a_on_an_unplayable_station_never_queue() {
 #[test]
 fn enter_on_a_playable_station_asks_to_queue_and_play_it() {
     let mut view = view();
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // country index
     press(&mut view, KeyCode::Enter); // Norway
     view.set_catalog(norway(), catalog());
@@ -1498,6 +1529,7 @@ fn enter_on_a_playable_station_asks_to_queue_and_play_it() {
 #[test]
 fn a_appends_a_station_without_starting_it() {
     let mut view = view();
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // country index
     press(&mut view, KeyCode::Enter); // Norway
     view.set_catalog(norway(), catalog());
@@ -1535,7 +1567,7 @@ fn a_hand_added_or_favourite_station_queues_too() {
     let section = view
         .labels()
         .iter()
-        .position(|label| label == "Stations without a country")
+        .position(|label| label == "My stations")
         .expect("the no-country section is listed");
     for _ in 0..section {
         press(&mut view, KeyCode::Char('j'));
@@ -1554,9 +1586,7 @@ fn a_hand_added_or_favourite_station_queues_too() {
 #[test]
 fn enter_on_a_tag_still_opens_its_stations() {
     let mut view = view();
-    for _ in 0..4 {
-        press(&mut view, KeyCode::Char('j')); // Browse genres & tags
-    }
+    onto(&mut view, "Browse genres & tags");
     press(&mut view, KeyCode::Enter); // into the tag index
     assert_eq!(view.place(), &Place::Tags);
     press(&mut view, KeyCode::Enter); // jazz
@@ -1607,9 +1637,7 @@ fn the_tag_place_behaves_the_same_way() {
         name: String::from("jazz"),
     };
     let mut view = view();
-    for _ in 0..4 {
-        press(&mut view, KeyCode::Char('j')); // Browse genres & tags
-    }
+    onto(&mut view, "Browse genres & tags"); // Browse genres & tags
     press(&mut view, KeyCode::Enter); // the tag index
     press(&mut view, KeyCode::Enter); // jazz
     assert_eq!(view.place(), &jazz);
@@ -1969,12 +1997,12 @@ fn the_no_country_section_lists_own_stations_then_no_country_favourites() {
     let section = view
         .labels()
         .iter()
-        .position(|label| label == "Stations without a country")
+        .position(|label| label == "My stations")
         .expect("the no-country section is listed");
     assert_eq!(
         view.labels(),
         [
-            "Stations without a country",
+            "My stations",
             "", // the dotted rule
             "▾ favourites",
             "★ Jazz One [MP3] · NO",
@@ -2015,9 +2043,7 @@ fn the_no_country_section_exists_only_with_content() {
     });
     let view = RadioView::new(store, Vec::new(), Vec::new(), None);
     assert!(
-        !view
-            .labels()
-            .contains(&"Stations without a country".to_owned()),
+        !view.labels().contains(&"My stations".to_owned()),
         "nothing belongs to no country, no section, got: {:?}",
         view.labels()
     );
@@ -2028,6 +2054,7 @@ fn the_no_country_section_exists_only_with_content() {
 #[test]
 fn the_selected_row_says_why_the_filter_rejected_it() {
     let mut view = view();
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // country index
     press(&mut view, KeyCode::Enter); // Norway
     view.set_catalog(norway(), catalog());
@@ -2064,7 +2091,7 @@ fn favourites_and_hand_added_stations_are_never_refusals() {
     let section = view
         .labels()
         .iter()
-        .position(|label| label == "Stations without a country")
+        .position(|label| label == "My stations")
         .expect("the no-country section is listed");
     for _ in 0..section {
         press(&mut view, KeyCode::Char('j'));
@@ -2305,7 +2332,7 @@ fn i_passes_on_every_row_but_a_rejected_catalog_station() {
     }
 
     // A playable catalog station is not reportable either.
-    press(&mut view, KeyCode::Char('g')); // back to the first row
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // the country index
     press(&mut view, KeyCode::Enter); // Norway
     view.set_catalog(norway(), catalog());
@@ -2347,7 +2374,7 @@ fn i_passes_on_every_row_but_a_rejected_catalog_station() {
     let section = view
         .labels()
         .iter()
-        .position(|label| label == "Stations without a country")
+        .position(|label| label == "My stations")
         .expect("the no-country section is listed");
     for _ in 0..section {
         press(&mut view, KeyCode::Char('j'));
@@ -2424,13 +2451,11 @@ fn i_on_any_other_row_never_reaches_an_opener_or_the_status_line() {
 
     shell(&mut app, KeyCode::Char('g'));
     let screen = app_screen(&app);
-    let section = screen
+    let _ = screen
         .lines()
-        .position(|line| line.contains("Stations without a country"))
+        .position(|line| line.contains("My stations"))
         .expect("the no-country section is on screen");
-    let _ = section;
-    // From the top: one `j` onto `Stations without a country`, `enter` in.
-    shell(&mut app, KeyCode::Char('j'));
+    // From the top: `enter` on `My stations`, the first row.
     shell(&mut app, KeyCode::Enter);
     shell(&mut app, KeyCode::Char('i'));
     assert!(
@@ -2523,7 +2548,7 @@ fn the_radio_list_draws_its_sections_and_lights_the_selected_row() {
         "Radio",
         "Browse all countries",
         "★ Germany",
-        "Stations without a country",
+        "My stations",
         "Browse genres & tags",
         "favourites",
         "★ Jazz One",
@@ -2559,8 +2584,8 @@ fn the_radio_list_draws_its_sections_and_lights_the_selected_row() {
     // The selected row is distinguishable: its cells wear the accent.
     let row = screen
         .lines()
-        .position(|line| line.contains("1. Browse all countries"))
-        .expect("the first row is on screen");
+        .position(|line| line.contains("1. My stations"))
+        .expect("the selected first row is on screen");
     let mut terminal =
         velo::ui::ratatui::Terminal::new(velo::ui::ratatui::backend::TestBackend::new(80, 24))
             .expect("a test terminal");
@@ -2738,6 +2763,7 @@ fn the_playing_station_is_marked_in_its_country_and_the_others_are_not() {
         String::from("https://stream.example/nova.mp3"),
         PlayState::Playing,
     )));
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // country index
     press(&mut view, KeyCode::Enter); // Norway
     view.set_catalog(norway(), catalog());
@@ -2760,9 +2786,7 @@ fn the_playing_station_is_marked_inside_a_tag_too() {
         String::from("https://stream.example/nova.mp3"),
         PlayState::Playing,
     )));
-    for _ in 0..4 {
-        press(&mut view, KeyCode::Char('j')); // Browse genres & tags
-    }
+    onto(&mut view, "Browse genres & tags");
     press(&mut view, KeyCode::Enter); // the tag index
     press(&mut view, KeyCode::Enter); // jazz
     view.set_catalog(
@@ -2835,6 +2859,7 @@ fn a_stopped_station_is_marked_with_the_stopped_marker_in_the_radio() {
         String::from("https://stream.example/nova.mp3"),
         PlayState::Stopped,
     )));
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // country index
     press(&mut view, KeyCode::Enter); // Norway
     view.set_catalog(norway(), catalog());
@@ -2870,6 +2895,7 @@ fn the_playing_marker_and_the_refusal_marker_can_share_a_row() {
         String::from("https://stream.example/live/index.m3u8"),
         PlayState::Playing,
     )));
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // country index
     press(&mut view, KeyCode::Enter); // Norway
     view.set_catalog(norway(), catalog());
@@ -2905,6 +2931,7 @@ fn the_playing_marker_leaves_the_selection_highlight_alone() {
         String::from("https://stream.example/nova.mp3"),
         PlayState::Playing,
     )));
+    onto(&mut view, "Browse all countries");
     press(&mut view, KeyCode::Enter); // country index
     press(&mut view, KeyCode::Enter); // Norway
     view.set_catalog(norway(), catalog());

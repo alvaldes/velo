@@ -25,18 +25,17 @@ pub enum Source {
 }
 
 impl Source {
-    /// Every source, in the order the first screen shows them (S2, revised by
-    /// the author: Radio leads, because a fresh install reaches for a station
-    /// before it has a folder to index, and the local library is the second
-    /// row rather than the first). `YouTube` (issue #70) sits directly beside
-    /// Radio: the two sources that go looking outside the machine.
+    /// Every source, in the order the first screen shows them (S2, revised
+    /// twice by the author: the machine's own lists — what you played, what
+    /// you saved — stay above the saved store's, and the store closes the
+    /// screen, playlists before favourites).
     pub const ALL: [Self; 6] = [
         Self::Radio,
         Self::Youtube,
         Self::Library,
         Self::RecentlyPlayed,
-        Self::Favourites,
         Self::Playlists,
+        Self::Favourites,
     ];
 
     /// The row's label, spelled as the issue names it (S2).

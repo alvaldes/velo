@@ -15,6 +15,7 @@
 //! frame.
 
 pub mod artwork;
+mod blocks;
 pub mod complete;
 pub mod indexing;
 pub mod radio;
@@ -504,6 +505,61 @@ enum Position {
         /// The playlist's name, the store's identity for it.
         name: String,
     },
+}
+
+/// One row the favourites screen shows (S4): a block row — the two-way
+/// split's heading, unnumbered like the radio's — or a track row, the
+/// store's own favourite together with its index in the store's list. The
+/// screen's cursor walks these rows as they are, and every action reads
+/// the store's index from the row, never the visible one a fold would
+/// move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FavouriteRow {
+    /// The heading of one of the two blocks: the remote one is the radio
+    /// mark, the local one the library's. Its own count stands as its
+    /// fact in the place's own wording, and a folded one hides the rows
+    /// it heads.
+    Block {
+        /// The block's title: `library` first, `radio` after it.
+        title: &'static str,
+        /// The key the session's fold memory remembers the block under —
+        /// the shared one (S4), keyed `favourites|library` and
+        /// `favourites|radio`.
+        key: String,
+        /// Whether the block sits folded: its rows are drawn only while
+        /// it is not.
+        folded: bool,
+        /// How many rows the block has, folded or not — the count it
+        /// shows.
+        count: usize,
+    },
+    /// One favourite row: the store's own entry, and the store's index
+    /// it came from — the index `enter`, `a` and the playing mark use,
+    /// because the stream is built from the store's list exactly as it
+    /// was (S4).
+    Track {
+        /// The store's favourite, as the file holds it.
+        favorite: crate::saved::Favorite,
+        /// Its index in the store's list the screen was opened on.
+        store_index: usize,
+    },
+}
+
+/// The favourites screen's library block, as the fold memory names it
+/// (S4): the place's prefix, the way the radio's `top|favourites` is.
+const LIBRARY_BLOCK: &str = "favourites|library";
+
+/// The favourites screen's radio block, as the fold memory names it (S4).
+const RADIO_BLOCK: &str = "favourites|radio";
+
+/// The count wording of the block `title` names (S4): the place's own
+/// nouns — a library favourite is a track, a radio favourite a station —
+/// as [`blocks::fact`] turns the count into the block's fact.
+fn block_nouns(title: &str) -> (&'static str, &'static str) {
+    match title {
+        "radio" => ("station", "stations"),
+        _ => ("track", "tracks"),
+    }
 }
 
 /// Where the stream that is playing came from. The row it plays is found by
@@ -1012,6 +1068,12 @@ pub struct App<'lib> {
     /// The rows the `Favourites` screen stands on (issue #7): the store's
     /// favourites as the file holds them, cloned in when the source opens.
     favourite_rows: Vec<crate::saved::Favorite>,
+    /// The session's fold memory for the favourites screen's blocks (S4):
+    /// the shared one (radio-folds S2, saved-screens S4), keyed
+    /// `favourites|library` and `favourites|radio` — the two fixed
+    /// booleans the screen carried became it. Never persisted, like the
+    /// radio view's.
+    favourite_folds: blocks::Folds,
     /// The rows the `Playlists` screen stands on (issue #4): the store's
     /// playlists — name and tracks — cloned in when the source opens. The
     /// track list of the open playlist is not here: its rows are read from
@@ -1210,6 +1272,7 @@ impl<'lib> App<'lib> {
             recent_rows: Vec::new(),
             favourites: crate::saved::Saved::default(),
             favourite_rows: Vec::new(),
+            favourite_folds: blocks::Folds::default(),
             playlist_rows: Vec::new(),
             playlist_prompt: None,
             url_prompt: None,
@@ -1325,6 +1388,7 @@ impl<'lib> App<'lib> {
             recent_rows: Vec::new(),
             favourites: crate::saved::Saved::default(),
             favourite_rows: Vec::new(),
+            favourite_folds: blocks::Folds::default(),
             playlist_rows: Vec::new(),
             playlist_prompt: None,
             url_prompt: None,
@@ -1917,6 +1981,113 @@ impl<'lib> App<'lib> {
         &self.favourite_rows
     }
 
+    /// Whether a favourite is one of the radio's (S3): its path is an
+    /// `http(s)` URL — a live station's key or a cliamp mark's, the same
+    /// remote-url rule the resolver already answers. Every other path is a
+    /// library track's.
+    fn favourite_is_radio(favorite: &crate::saved::Favorite) -> bool {
+        crate::subsonic::cache::is_remote_url(Path::new(&favorite.path))
+    }
+
+    /// The favourites screen's typed rows (S4): built whole from the
+    /// store's rows (`favourite_rows`), with the cursor walking them as
+    /// they are. Two blocks, `library` first and `radio` after it — the
+    /// store's list is never mixed — each block's track rows following it
+    /// while it is open, each carrying the store's index it came from. A
+    /// block with no rows of its kind is no row at all, and with neither
+    /// kind the screen is empty and says so. The blocks' folds live in
+    /// the session's shared fold memory (S4), under `favourites|library`
+    /// and `favourites|radio`.
+    fn favourite_screen_rows(&self) -> Vec<FavouriteRow> {
+        let library: Vec<usize> = self
+            .favourite_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, favorite)| !Self::favourite_is_radio(favorite))
+            .map(|(index, _)| index)
+            .collect();
+        let radio: Vec<usize> = self
+            .favourite_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, favorite)| Self::favourite_is_radio(favorite))
+            .map(|(index, _)| index)
+            .collect();
+        let mut rows = Vec::new();
+        if !library.is_empty() {
+            let folded = self.favourite_folds.folded(LIBRARY_BLOCK, false);
+            rows.push(FavouriteRow::Block {
+                title: "library",
+                key: String::from(LIBRARY_BLOCK),
+                folded,
+                count: library.len(),
+            });
+            if !folded {
+                rows.extend(library.into_iter().map(|store_index| FavouriteRow::Track {
+                    favorite: self.favourite_rows[store_index].clone(),
+                    store_index,
+                }));
+            }
+        }
+        if !radio.is_empty() {
+            let folded = self.favourite_folds.folded(RADIO_BLOCK, false);
+            rows.push(FavouriteRow::Block {
+                title: "radio",
+                key: String::from(RADIO_BLOCK),
+                folded,
+                count: radio.len(),
+            });
+            if !folded {
+                rows.extend(radio.into_iter().map(|store_index| FavouriteRow::Track {
+                    favorite: self.favourite_rows[store_index].clone(),
+                    store_index,
+                }));
+            }
+        }
+        rows
+    }
+
+    /// Which favourite the visible row stands on (S4): the store's index
+    /// the row itself carries — never a visible-row name — or `None` on a
+    /// block row, which heads the rows and opens nothing.
+    fn favourite_at(&self, visible: usize) -> Option<usize> {
+        match self.favourite_screen_rows().get(visible)? {
+            FavouriteRow::Track { store_index, .. } => Some(*store_index),
+            FavouriteRow::Block { .. } => None,
+        }
+    }
+
+    /// The visible row a favourite stands under (S4), for the playing
+    /// marker: `None` while its block sits folded — a hidden row shows no
+    /// marker on screen.
+    fn favourite_visible_of(&self, index: usize) -> Option<usize> {
+        self.favourite_screen_rows().iter().position(
+            |row| matches!(row, FavouriteRow::Track { store_index, .. } if *store_index == index),
+        )
+    }
+
+    /// Whether the cursor rests on a block row (S3), where `enter` and
+    /// `space` toggle the fold. Outside the favourites screen, never.
+    fn cursor_on_favourite_block(&self) -> bool {
+        matches!(self.position, Position::Favourites)
+            && self
+                .favourite_screen_rows()
+                .get(self.selected)
+                .is_some_and(|row| matches!(row, FavouriteRow::Block { .. }))
+    }
+
+    /// Folds or unfolds the block the cursor rests on (S3): the row's own
+    /// key names it in the shared fold memory (S4), and the row's own
+    /// state is what flips. The cursor needs no touching: the block keeps
+    /// its place in the rows — only what it heads appears and disappears
+    /// beneath it — so it stays on the fold's row.
+    fn toggle_favourite_block(&mut self) {
+        if let Some(FavouriteRow::Block { key, folded, .. }) =
+            self.favourite_screen_rows().get(self.selected)
+        {
+            self.favourite_folds.toggle(key.clone(), *folded);
+        }
+    }
     /// Opens the `Playlists` source (issue #4): the saved store's playlists,
     /// one row per name, in the order the file holds them — cloned in here,
     /// never re-read while the screen is open. This is not a level of the
@@ -3586,10 +3757,11 @@ impl<'lib> App<'lib> {
                 .get(index)
                 .map(crate::history::Entry::identity),
             // A favourite row's identity is its path, exactly as the store
-            // holds it (issue #7).
+            // holds it (issue #7), reached through the visible layout (S3):
+            // a block row identifies nothing — a fold never keeps a fold.
             Position::Favourites => self
-                .favourite_rows
-                .get(index)
+                .favourite_at(index)
+                .and_then(|favourite| self.favourite_rows.get(favourite))
                 .map(|favorite| favorite.path.clone()),
             // A playlist row's identity is its name (issue #4); a track row's
             // is its path, exactly as the store holds it.
@@ -3961,6 +4133,16 @@ impl<'lib> App<'lib> {
             }
             // `shift+↓`/`shift+↑` beside `J`/`K` (issue #38): the same move,
             // without leaving the arrow keys.
+            // The favourites screen's two blocks (S3): on a block row,
+            // `enter` and `space` fold or unfold it — the radio's fold
+            // keys. On a favourite row the keys keep what they have always
+            // done, and everywhere else `space` still pauses.
+            KeyCode::Enter | KeyCode::Char(' ')
+                if self.view == View::Library && self.cursor_on_favourite_block() =>
+            {
+                self.toggle_favourite_block();
+                Action::None
+            }
             KeyCode::Enter if self.view == View::Queue => {
                 if self.queue.is_empty() {
                     Action::None
@@ -5127,7 +5309,17 @@ impl<'lib> App<'lib> {
             {
                 play
             }
-            Position::Favourites if !self.favourite_rows.is_empty() => play,
+            Position::Favourites => {
+                // The two blocks (S4): on a block row nothing opens, and
+                // on a track row it plays from the row — the store's
+                // index the row carries, never the visible one, because
+                // the stream is built from the store's list exactly as
+                // it was.
+                match self.favourite_at(self.selected) {
+                    Some(from) => Action::Play { from },
+                    None => Action::None,
+                }
+            }
             Position::Playlists if !self.playlist_rows.is_empty() => Action::Descend,
             Position::Playlist { .. } if !self.open_playlist_tracks().is_empty() => play,
             Position::Artists if !self.artists.is_empty() => Action::Descend,
@@ -5708,8 +5900,8 @@ impl<'lib> App<'lib> {
                     .get(self.selected)
                     .map(|entry| Entry::from(entry.path.clone())),
                 Position::Favourites => self
-                    .favourite_rows
-                    .get(self.selected)
+                    .favourite_at(self.selected)
+                    .and_then(|index| self.favourite_rows.get(index))
                     .map(|favorite| Entry::from(PathBuf::from(&favorite.path))),
                 Position::Playlist { .. } => self
                     .open_playlist_tracks()
@@ -6904,6 +7096,8 @@ impl<'lib> App<'lib> {
                 "Queue".to_owned(),
                 plural(self.queue.len(), "track", "tracks"),
             )
+        } else if let Some((label, count)) = self.saved_header() {
+            (label, count)
         } else {
             (
                 "Files".to_owned(),
@@ -6916,6 +7110,30 @@ impl<'lib> App<'lib> {
             Span::styled(format!("  [{count}]"), Style::new().fg(self.theme.dim)),
         ]);
         frame.render_widget(Paragraph::new(line), area);
+    }
+
+    /// The saved screens' header (S2): the three sources whose rows are
+    /// the history's or the store's name their parent — the screen the
+    /// sources row opened — and count in the nouns their own rows use,
+    /// never `Files` and never another screen's name. `None` on every
+    /// other screen: `Files` stays what it is where it is true, the
+    /// command line's own list.
+    fn saved_header(&self) -> Option<(String, String)> {
+        match &self.position {
+            Position::Recent => Some((
+                String::from("Recently played"),
+                plural(self.recent_rows.len(), "entry", "entries"),
+            )),
+            Position::Playlists => Some((
+                String::from("Playlists"),
+                plural(self.playlist_rows.len(), "playlist", "playlists"),
+            )),
+            Position::Favourites => Some((
+                String::from("Favourites"),
+                plural(self.favourite_rows.len(), "favourite", "favourites"),
+            )),
+            _ => None,
+        }
     }
 
     /// The library's header line: the four views, each numbered when
@@ -7023,6 +7241,15 @@ impl<'lib> App<'lib> {
                 return;
             }
             (self.queue_rows(width), self.queue_selected)
+        } else if matches!(self.position, Position::Favourites) {
+            // The favourites screen's own layout (S3): the two blocks and
+            // the rows they head. An empty screen — neither kind — says
+            // what it always said (S3).
+            if let Some(message) = self.empty_message() {
+                draw_empty(frame, area, message, self.theme.dim);
+                return;
+            }
+            (self.favourites_rows(width), self.selected)
         } else {
             if let Some(message) = self.empty_message() {
                 draw_empty(frame, area, message, self.theme.dim);
@@ -7152,6 +7379,79 @@ impl<'lib> App<'lib> {
                 ))
             })
             .collect()
+    }
+
+    /// The favourites screen's rows (S3): the visible layout drawn — the
+    /// block rows first, unnumbered like the radio's, their icon telling
+    /// the fold (`▾` open, `▸` folded) and their own count standing as the
+    /// fact against the right edge; then the rows they head, numbered the
+    /// way the screen always numbered its rows — over the visible ones,
+    /// the way the radio's blocks leave no gap behind a fold — and marked,
+    /// starred and named exactly as this screen's rows always were.
+    fn favourites_rows(&self, width: u16) -> Vec<ListItem<'static>> {
+        let layout = self.favourite_screen_rows();
+        let standing = self.playing_row();
+        let digits = digits(
+            layout
+                .iter()
+                .filter(|row| matches!(row, FavouriteRow::Track { .. }))
+                .count(),
+        );
+        let mut rows = Vec::with_capacity(layout.len());
+        let mut number = 0usize;
+        for (visible, row) in layout.iter().enumerate() {
+            match row {
+                FavouriteRow::Track {
+                    favorite,
+                    store_index,
+                } => {
+                    number += 1;
+                    let (name, note, fact) = file_entry_text(
+                        &favorite.path,
+                        favorite.artist.as_deref(),
+                        favorite.album.as_deref(),
+                        favorite.title.as_deref(),
+                        &self.song_titles,
+                    );
+                    rows.push(ListItem::new(list_row(
+                        ListRow {
+                            mark: self.row_mark(standing == Some(visible), false),
+                            number: Some(number),
+                            digits,
+                            name: self.starred_name(*store_index, name),
+                            note,
+                            fact,
+                        },
+                        width,
+                        &self.theme,
+                    )));
+                }
+                // The block row (S4): its label is the shared one and its
+                // fact the count in the place's wording, through the same
+                // module the radio's blocks read.
+                FavouriteRow::Block {
+                    title,
+                    folded,
+                    count,
+                    ..
+                } => rows.push(ListItem::new(list_row(
+                    ListRow {
+                        mark: RowMark::None,
+                        number: None,
+                        digits,
+                        name: blocks::label(*folded, title),
+                        note: String::new(),
+                        fact: {
+                            let (one, many) = block_nouns(title);
+                            blocks::fact(*count, one, many)
+                        },
+                    },
+                    width,
+                    &self.theme,
+                ))),
+            }
+        }
+        rows
     }
 
     /// The row's name with the saved store's `★` before it when the row is
@@ -8313,9 +8613,13 @@ impl<'lib> App<'lib> {
             }
             Position::Favourites => {
                 let path = self.playing_path()?;
-                self.favourite_rows
+                let index = self
+                    .favourite_rows
                     .iter()
-                    .position(|favorite| favorite.path == path.to_string_lossy())
+                    .position(|favorite| favorite.path == path.to_string_lossy())?;
+                // The row marks itself only while it is drawn (S3): a
+                // folded block hides its rows, the marker with them.
+                self.favourite_visible_of(index)
             }
             Position::Playlist { .. } => {
                 let path = self.playing_path()?;
@@ -8527,8 +8831,21 @@ impl<'lib> App<'lib> {
         match self.view {
             // The sources screen's list is its own; the keys that reach here
             // never do while it is up (issue #3), so it follows the library.
-            View::Library | View::Sources => self.row_count(),
+            // The favourites screen's blocks count too (S3): the cursor
+            // moves over them.
+            View::Library | View::Sources => self.visible_row_count(),
             View::Queue => self.queue.len(),
+        }
+    }
+
+    /// How many rows the current level shows on screen (S3): the level's
+    /// own rows everywhere, except the favourites screen where the two
+    /// block rows are rows the cursor moves over too.
+    fn visible_row_count(&self) -> usize {
+        if matches!(self.position, Position::Favourites) {
+            self.favourite_screen_rows().len()
+        } else {
+            self.row_count()
         }
     }
 
@@ -8817,6 +9134,21 @@ impl<'lib> App<'lib> {
     /// row appends itself too (T12c): the queue holds the `subsonic://…`
     /// entry, and the producer resolves it through the cache when it is
     /// reached — appending never starts a download.
+    /// Queues the favourite the favourites screen's cursor rests on (issue
+    /// #7, S3): the store's path verbatim, the store's index the row
+    /// carried in (S4) — and a block row queues nothing, it heads the
+    /// rows.
+    fn append_favourite(&mut self) {
+        let Some(path) = (match self.favourite_screen_rows().get(self.selected) {
+            Some(FavouriteRow::Track { favorite, .. }) => Some(PathBuf::from(&favorite.path)),
+            _ => None,
+        }) else {
+            return;
+        };
+        self.edit_queue(|queue| queue.push(Entry::from(path)));
+        self.status = format!("velo: added {}", plural(1, "track", "tracks"));
+    }
+
     fn append_selection(&mut self) {
         // A playlist's track list (issue #4) is its own list, not `tracks`:
         // a row appends the store's path verbatim, like a favourite's.
@@ -8830,14 +9162,10 @@ impl<'lib> App<'lib> {
             return;
         }
         // The favourites list (issue #7) is its own list, not `tracks`: a
-        // row appends the store's path verbatim.
+        // row appends the store's path verbatim. A block row (S3) appends
+        // nothing — it heads the rows and queues none of them.
         if matches!(self.position, Position::Favourites) {
-            let Some(favorite) = self.favourite_rows.get(self.selected) else {
-                return;
-            };
-            let path = PathBuf::from(&favorite.path);
-            self.edit_queue(|queue| queue.push(Entry::from(path)));
-            self.status = format!("velo: added {}", plural(1, "track", "tracks"));
+            self.append_favourite();
             return;
         }
         // The recent list holds the file's entries (issue #33): a station
