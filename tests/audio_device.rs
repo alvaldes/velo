@@ -550,8 +550,13 @@ fn d_opens_a_picker_listing_the_machine_s_outputs() {
     assert!(app.device_picker_open(), "`d` must open the device picker");
     assert_eq!(
         app.device_picker_names(),
-        ["Speakers", "Headphones", "HDMI"],
-        "the picker lists every output the lister offered"
+        [
+            "Default output (Speakers)",
+            "Speakers",
+            "Headphones",
+            "HDMI"
+        ],
+        "the picker offers the system default first, then every output the lister offered"
     );
 }
 
@@ -563,7 +568,10 @@ fn a_machine_with_one_device_still_lists_it() {
     press(&mut app, KeyCode::Char('d'));
 
     assert!(app.device_picker_open());
-    assert_eq!(app.device_picker_names(), ["Speakers"]);
+    assert_eq!(
+        app.device_picker_names(),
+        ["Default output (Speakers)", "Speakers"]
+    );
 }
 
 #[test]
@@ -574,7 +582,7 @@ fn the_picker_marks_the_device_in_use_and_starts_on_it() {
 
     press(&mut app, KeyCode::Char('d'));
 
-    assert_eq!(app.device_picker_cursor(), 1, "the cursor starts on it");
+    assert_eq!(app.device_picker_cursor(), 2, "the cursor starts on it");
     assert_eq!(
         app.device_picker_in_use().as_deref(),
         Some("Headphones"),
@@ -597,11 +605,13 @@ fn j_k_and_the_arrows_move_and_wrap() {
     press(&mut app, KeyCode::Down);
     assert_eq!(app.device_picker_cursor(), 2);
     press(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.device_picker_cursor(), 3);
+    press(&mut app, KeyCode::Char('j'));
     assert_eq!(app.device_picker_cursor(), 0, "`j` wraps at the end");
     press(&mut app, KeyCode::Char('k'));
-    assert_eq!(app.device_picker_cursor(), 2, "`k` wraps at the start");
+    assert_eq!(app.device_picker_cursor(), 3, "`k` wraps at the start");
     press(&mut app, KeyCode::Up);
-    assert_eq!(app.device_picker_cursor(), 1);
+    assert_eq!(app.device_picker_cursor(), 2);
 }
 
 #[test]
@@ -635,6 +645,8 @@ fn enter_switches_and_writes_the_choice_into_the_config() {
     app.set_device_lister(list(&["Speakers", "Headphones"], Some("Speakers")));
     app.set_config_file(Some(path.clone()));
     press(&mut app, KeyCode::Char('d'));
+    // The default row is first: two rows down is Headphones.
+    press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Char('j'));
 
     press(&mut app, KeyCode::Enter);
@@ -689,6 +701,7 @@ fn without_a_config_file_the_switch_still_happens() {
     let mut app = App::new(Vec::new());
     app.set_device_lister(list(&["Speakers", "Headphones"], Some("Speakers")));
     press(&mut app, KeyCode::Char('d'));
+    press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Char('j'));
 
     press(&mut app, KeyCode::Enter);
@@ -772,5 +785,141 @@ fn the_lister_is_asked_once_per_opening() {
         ASKS.load(Ordering::Relaxed),
         1,
         "opening the picker asks the machine once"
+    );
+}
+
+// ------------------------------------------- the system default row (S1-S2)
+
+/// The system default is a row of its own, and it is the one marked while the
+/// session follows it: nothing chosen is already following the machine, so the
+/// dot sits there from the first opening, with the device it points at named.
+#[test]
+fn the_picker_offers_the_system_default_first_and_marks_it_in_use() {
+    let mut app = App::new(Vec::new());
+    app.set_device_lister(list(&["Speakers", "Headphones"], Some("Speakers")));
+
+    press(&mut app, KeyCode::Char('d'));
+
+    assert_eq!(
+        app.device_picker_names().first().map(String::as_str),
+        Some("Default output (Speakers)"),
+        "the default row stands first and names the device it points at"
+    );
+    assert_eq!(app.device_picker_cursor(), 0, "the cursor starts there");
+    assert_eq!(app.device_picker_in_use(), None, "the default is in use");
+    assert!(
+        render(&app).contains("\u{25cf} Default output (Speakers)"),
+        "the drawing marks the default row"
+    );
+}
+
+/// A machine whose default cpal cannot name still offers the row: the choice is
+/// to follow the machine, which is not the same as knowing where it points.
+#[test]
+fn a_machine_without_a_named_default_still_offers_the_row() {
+    let mut app = App::new(Vec::new());
+    app.set_device_lister(list(&["Speakers"], None));
+
+    press(&mut app, KeyCode::Char('d'));
+
+    assert_eq!(
+        app.device_picker_names(),
+        ["Default output", "Speakers"],
+        "the row stands without a name in it"
+    );
+}
+
+/// Choosing the default row forgets `[audio] device` — a name that is stale or
+/// misspelt must not come back — and says where the sound went in the row's own
+/// words. Every other line of the file survives the surgical removal.
+#[test]
+fn choosing_the_system_default_forgets_the_configured_device() {
+    let dir = temp_dir("forget");
+    let path = config_file(&dir);
+    let text = fs::read_to_string(&path).expect("the config reads")
+        + "\n[audio]\ndevice = \"Headphones\"\n";
+    fs::write(&path, text).expect("the config writes");
+    let mut app = App::new(Vec::new());
+    app.set_device_lister(list(&["Speakers", "Headphones"], Some("Speakers")));
+    app.set_audio_device(Some("Headphones".to_owned()));
+    app.set_config_file(Some(path.clone()));
+
+    press(&mut app, KeyCode::Char('d'));
+    assert_eq!(
+        app.device_picker_cursor(),
+        2,
+        "the cursor starts on Headphones"
+    );
+    press(&mut app, KeyCode::Char('k'));
+    press(&mut app, KeyCode::Char('k'));
+    assert_eq!(app.device_picker_cursor(), 0, "the default row is focused");
+    press(&mut app, KeyCode::Enter);
+
+    assert_eq!(
+        app.audio_device(),
+        None,
+        "the session follows the machine again"
+    );
+    assert_eq!(
+        app.status(),
+        "output: Default output (Speakers)",
+        "the line names the row that was chosen"
+    );
+    let after = fs::read_to_string(&path).expect("the config reads");
+    assert!(
+        !after.contains("device ="),
+        "the key is gone, so the next launch follows the machine:\n{after}"
+    );
+    assert!(
+        after.contains("bit_perfect = false\n") && after.contains("volume = 70\n"),
+        "the surgical removal keeps every other line:\n{after}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The default already in use is a close, not a rebuild and not a write: the
+/// same rule the device already in use follows (audio-device.md L6).
+#[test]
+fn the_default_already_in_use_writes_nothing() {
+    let dir = temp_dir("default-in-use");
+    let path = config_file(&dir);
+    let mut app = App::new(Vec::new());
+    app.set_device_lister(list(&["Speakers", "Headphones"], Some("Speakers")));
+    app.set_config_file(Some(path.clone()));
+    let before = fs::read_to_string(&path).expect("the config reads");
+    press(&mut app, KeyCode::Char('d'));
+
+    press(&mut app, KeyCode::Enter);
+
+    assert_eq!(app.audio_device(), None);
+    assert_eq!(app.status(), "output: Default output (Speakers)");
+    assert_eq!(
+        fs::read_to_string(&path).expect("the config reads"),
+        before,
+        "nothing was there to forget, so nothing is written"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A switch whose device fell back follows where the sound went (S3): the
+/// name that failed is never adopted as the choice, because the sound is on
+/// the machine's default instead. A device that opened as asked keeps its own
+/// name, and the default row stays the default.
+#[test]
+fn a_switch_that_fell_back_follows_the_machine_not_the_name_that_failed() {
+    assert_eq!(
+        App::adopted_target_for_tests(Some("USB DAC"), "Speakers"),
+        None,
+        "the device that failed is not the one that plays: the session follows the machine"
+    );
+    assert_eq!(
+        App::adopted_target_for_tests(Some("Headphones"), "Headphones"),
+        Some("Headphones"),
+        "a device that opened as asked is the choice"
+    );
+    assert_eq!(
+        App::adopted_target_for_tests(None, "Speakers"),
+        None,
+        "the default row asks for the machine, whatever device it points at"
     );
 }

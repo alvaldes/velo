@@ -98,6 +98,23 @@ const SEARCHING_LINE_PREFIX: &str = "⟳ searching ";
 /// whole ahead of them.
 const STREAMING_LINE_PREFIX: &str = "▸ streaming ";
 
+/// The device picker's row for the system default (device-default S1): the
+/// output the machine is configured to play on, which the picker draws with
+/// the device it points at and the status line says as where the sound went.
+const DEFAULT_OUTPUT_ROW: &str = "Default output";
+
+/// What the session follows after a switch actually opened `opened`
+/// (device-default S3): the device that was asked for when it is the one that
+/// sounded, else the system default — a device that fell back is not the
+/// device that plays, so the choice travels to where the sound went, never to
+/// the name that failed.
+fn adopted_target<'a>(requested: Option<&'a str>, opened: &str) -> Option<&'a str> {
+    match requested {
+        Some(name) if name != opened => None,
+        _ => requested,
+    }
+}
+
 /// What one key press asks the runtime to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -1654,23 +1671,23 @@ impl<'lib> App<'lib> {
         }
     }
 
-    /// The picker's rows, in the order the machine's outputs were listed
-    /// (issue #44, S1).
+    /// The picker's rows, as the labels it draws — the system default's
+    /// first (device-default S1).
     #[must_use]
     pub fn device_picker_names(&self) -> Vec<String> {
         match &self.device_picker {
-            Some(picker) => picker.names.clone(),
+            Some(picker) => picker.rows.iter().map(|row| row.label.clone()).collect(),
             None => Vec::new(),
         }
     }
 
-    /// The device the picker marks as in use (issue #44, S1): the player's
-    /// own while one plays, else the session's choice, else the default.
+    /// The device the picker marks as in use (issue #44, S1): `None` is the
+    /// system default — the row that follows the machine (device-default S1).
     #[must_use]
     pub fn device_picker_in_use(&self) -> Option<String> {
         self.device_picker
             .as_ref()
-            .map(|picker| picker.in_use.clone())
+            .and_then(|picker| picker.in_use.clone())
     }
 
     /// The output device the session opens (issue #44, S3); `None` is the
@@ -1694,6 +1711,16 @@ impl<'lib> App<'lib> {
     /// way [`App::set_url_opener`] stands in for the browser.
     pub fn set_device_lister(&mut self, lister: impl Fn() -> DeviceList + 'static) {
         self.device_lister = Box::new(lister);
+    }
+
+    /// [`adopted_target`] as the tests observe it (device-default S3): what the
+    /// session follows after a switch opened `opened`.
+    #[must_use]
+    pub fn adopted_target_for_tests<'a>(
+        requested: Option<&'a str>,
+        opened: &str,
+    ) -> Option<&'a str> {
+        adopted_target(requested, opened)
     }
 
     /// The palette as the `[theme]` table wrote it (S4): the colours the
@@ -6200,40 +6227,57 @@ impl<'lib> App<'lib> {
         }
     }
 
-    /// Opens the device picker (issue #44, S1): the machine's outputs, one
-    /// row each — a machine with one device still lists it — with the
-    /// cursor starting on the one in use. A machine with no output says so
-    /// instead of opening an empty card.
+    /// Opens the device picker (issue #44, S1; device-default S1): the system
+    /// default first — the output the machine is set to, naming the device it
+    /// points at — then the machine's outputs, one row each, a machine with
+    /// one device still listing it, with the cursor starting on the one in
+    /// use. A machine with no output says so instead of opening an empty card.
     fn open_device_picker(&mut self) {
         let list = (self.device_lister)();
         if list.names.is_empty() {
             self.note("velo: no audio output device");
             return;
         }
-        let in_use = self.device_in_use(&list);
-        let cursor = list
-            .names
+        let in_use = self.device_in_use();
+        let mut rows = vec![DeviceRow {
+            label: Self::default_row_label(&list),
+            device: None,
+        }];
+        rows.extend(list.names.iter().map(|name| DeviceRow {
+            label: name.clone(),
+            device: Some(name.clone()),
+        }));
+        let cursor = rows
             .iter()
-            .position(|name| *name == in_use)
+            .position(|row| row.device == in_use)
             .unwrap_or(0);
         self.device_picker = Some(DevicePicker {
-            names: list.names,
+            rows,
             in_use,
             cursor,
         });
     }
 
-    /// The device in use: the player's own while one runs — a switch may
-    /// have chosen a device the config does not carry — else the session's
-    /// choice, else the system default.
-    fn device_in_use(&self, list: &DeviceList) -> String {
-        if let Some(player) = &self.player {
-            return player.device_name().to_owned();
+    /// The row that stands for the system default (device-default S1): the
+    /// output the machine is configured to play on, naming the device it
+    /// points at when the machine has one.
+    fn default_row_label(list: &DeviceList) -> String {
+        match &list.default {
+            Some(name) => format!("{DEFAULT_OUTPUT_ROW} ({name})"),
+            None => DEFAULT_OUTPUT_ROW.to_owned(),
         }
-        self.audio_device
-            .clone()
-            .or_else(|| list.default.clone())
-            .unwrap_or_else(|| list.names.first().cloned().unwrap_or_default())
+    }
+
+    /// The device in use (issue #44, S1; device-default S1): `None` while the
+    /// session follows the system default — nothing chosen, or the default
+    /// chosen — else the player's own name while one runs, a launch may have
+    /// fallen back, else the session's choice.
+    fn device_in_use(&self) -> Option<String> {
+        self.audio_device.as_ref()?;
+        match &self.player {
+            Some(player) => Some(player.device_name().to_owned()),
+            None => self.audio_device.clone(),
+        }
     }
 
     /// The keys while the device picker is open (issue #44, S1): `j`/`k`
@@ -6247,7 +6291,7 @@ impl<'lib> App<'lib> {
         let count = self
             .device_picker
             .as_ref()
-            .map_or(0, |picker| picker.names.len());
+            .map_or(0, |picker| picker.rows.len());
         match code {
             KeyCode::Char('j') | KeyCode::Down => {
                 if let Some(picker) = self.device_picker.as_mut()
@@ -6265,9 +6309,10 @@ impl<'lib> App<'lib> {
             }
             KeyCode::Enter => {
                 if let Some(picker) = self.device_picker.take()
-                    && let Some(name) = picker.names.get(picker.cursor)
+                    && let Some(row) = picker.rows.get(picker.cursor)
                 {
-                    self.switch_audio_device(name);
+                    let (device, label) = (row.device.clone(), row.label.clone());
+                    self.switch_audio_device(device.as_deref(), &label);
                 }
             }
             KeyCode::Esc => {
@@ -6287,10 +6332,9 @@ impl<'lib> App<'lib> {
     /// leaves the current output playing and says why in one status line
     /// (S4). Switching to the device already in use is a close, not a
     /// rebuild — a gap for nothing is not a switch.
-    fn switch_audio_device(&mut self, name: &str) {
-        let in_use = self.device_in_use(&(self.device_lister)());
-        if name == in_use {
-            self.status = format!("output: {name}");
+    fn switch_audio_device(&mut self, device: Option<&str>, label: &str) {
+        if self.device_in_use() == device.map(str::to_owned) {
+            self.status = format!("output: {label}");
             return;
         }
         let at = self
@@ -6298,11 +6342,11 @@ impl<'lib> App<'lib> {
             .as_ref()
             .map(|player| (player.current_index(), player.position()));
         let Some((track, offset)) = at else {
-            self.adopt_device(name);
+            self.adopt_device(device, label);
             return;
         };
         if self.queue.is_empty() || track >= self.queue.len() {
-            self.adopt_device(name);
+            self.adopt_device(device, label);
             return;
         }
         let queue = Arc::new(Mutex::new(self.queue.clone()));
@@ -6319,13 +6363,25 @@ impl<'lib> App<'lib> {
             self.repeat,
             self.mono,
             self.bit_perfect,
-            Some(name),
+            device,
             self.resolver.clone(),
             // The interface owns the screen: a device error says itself on
             // the status line, never on stderr mid-frame.
             Screen::Interface,
         ) {
             Ok(player) => {
+                // What opened is what the session follows (device-default
+                // S3): a chosen device that fell back to the machine's
+                // default is not the one that sounded, so the choice becomes
+                // the default, never the name that failed — the notice the
+                // player queued says which device could not be opened.
+                let opened = player.device_name().to_owned();
+                let adopted = adopted_target(device, &opened).map(str::to_owned);
+                let adopted_label = if adopted.is_none() && device.is_some() {
+                    Self::default_row_label(&(self.device_lister)())
+                } else {
+                    label.to_owned()
+                };
                 if let Some(old) = self.player.take() {
                     old.stop();
                 }
@@ -6335,7 +6391,7 @@ impl<'lib> App<'lib> {
                 self.shared = Some(queue);
                 self.player = Some(player);
                 self.state = PlayState::Playing;
-                self.adopt_device(name);
+                self.adopt_device(adopted.as_deref(), &adopted_label);
             }
             Err(error) => {
                 // The old player was never touched: the music keeps playing
@@ -6345,16 +6401,25 @@ impl<'lib> App<'lib> {
         }
     }
 
-    /// Adopts the chosen device for the rest of the session and remembers
-    /// it in the config file, written only when it changed (issue #44, S3)
-    /// — the way `z` writes shuffle and the visualizer writes its own key.
-    fn adopt_device(&mut self, name: &str) {
-        self.audio_device = Some(name.to_owned());
-        if self.saved_audio_device.as_deref() != Some(name) {
-            self.saved_audio_device = Some(name.to_owned());
-            self.remember(Some("audio"), "device", &Self::toml_string(name));
+    /// Adopts the chosen output for the rest of the session and remembers it
+    /// in the config file, written only when it changed (issue #44, S3) — and
+    /// forgotten when the session goes back to the system default, so the next
+    /// launch follows whatever the machine is set to (device-default S2) — the
+    /// way `z` writes shuffle and the visualizer writes its own key.
+    fn adopt_device(&mut self, device: Option<&str>, label: &str) {
+        if let Some(name) = device {
+            self.audio_device = Some(name.to_owned());
+            if self.saved_audio_device.as_deref() != Some(name) {
+                self.saved_audio_device = Some(name.to_owned());
+                self.remember(Some("audio"), "device", &Self::toml_string(name));
+            }
+        } else {
+            self.audio_device = None;
+            if self.saved_audio_device.take().is_some() {
+                self.forget(Some("audio"), "device");
+            }
         }
-        self.status = format!("output: {name}");
+        self.status = format!("output: {label}");
     }
 
     /// Takes the visualizer to the whole body (issue #40, S4), remembering
@@ -8284,27 +8349,28 @@ impl<'lib> App<'lib> {
         );
     }
 
-    /// The device picker (issue #44): the theme picker's card, one row per
-    /// output, the focused row in the accent and the one in use marked with
-    /// the live dot, titled ` output `.
+    /// The device picker (issue #44; device-default S1): the theme picker's
+    /// card, one row per output — the system default's first — the focused row
+    /// in the accent and the one in use marked with the live dot, titled
+    /// ` output `.
     fn draw_device_picker(&self, frame: &mut Frame, area: Rect, picker: &DevicePicker) {
         let width = u16::try_from(
             picker
-                .names
+                .rows
                 .iter()
-                .map(|name| name.chars().count() + 2)
+                .map(|row| row.label.chars().count() + 2)
                 .max()
                 .unwrap_or(0)
                 + 4,
         )
         .unwrap_or(area.width);
-        let height = u16::try_from(picker.names.len() + 2).unwrap_or(area.height);
+        let height = u16::try_from(picker.rows.len() + 2).unwrap_or(area.height);
         let box_area = centered(area, width, height);
         let lines = picker
-            .names
+            .rows
             .iter()
             .enumerate()
-            .map(|(index, name)| {
+            .map(|(index, row)| {
                 let style = if index == picker.cursor {
                     Style::new().fg(self.theme.accent)
                 } else {
@@ -8312,10 +8378,10 @@ impl<'lib> App<'lib> {
                 };
                 // The one in use carries the live dot the radio's footer
                 // uses; the rest are indented to keep the rows straight.
-                let label = if *name == picker.in_use {
-                    format!("\u{25cf} {name}")
+                let label = if row.device == picker.in_use {
+                    format!("\u{25cf} {}", row.label)
                 } else {
-                    format!("  {name}")
+                    format!("  {}", row.label)
                 };
                 Line::styled(label, style)
             })
@@ -11096,19 +11162,31 @@ struct VisualizerPicker {
     snapshot: Visualizer,
 }
 
-/// The open device picker (issue #44, S1): the machine's outputs as the
-/// lister returned them when it opened, and the one in use, marked in the
-/// drawing. There is no preview — a device is heard, not seen — so a move
-/// touches nothing; `enter` switches, `esc` closes without changing
-/// anything.
+/// The open device picker (issue #44, S1; device-default S1): the rows as the
+/// lister answered when it opened — the system default first, then the
+/// machine's outputs — and the one in use, marked in the drawing. There is no
+/// preview — a device is heard, not seen — so a move touches nothing; `enter`
+/// switches, `esc` closes without changing anything.
 struct DevicePicker {
-    /// The offered names, frozen at open: the machine's outputs, in the
-    /// order the lister gave them.
-    names: Vec<String>,
+    /// The offered rows, frozen at open: the system default, then the machine's
+    /// outputs in the order the lister gave them.
+    rows: Vec<DeviceRow>,
     /// The device in use when the picker opened: the row the mark sits on.
-    in_use: String,
+    /// `None` is the system default, the row that follows the machine.
+    in_use: Option<String>,
     /// The focused row.
     cursor: usize,
+}
+
+/// One row of the device picker (device-default S1): what it draws, and the
+/// device it opens — `None` is the system default, the output the machine is
+/// configured to play on.
+struct DeviceRow {
+    /// The label the row draws, and the words the status line uses when it is
+    /// chosen.
+    label: String,
+    /// The device the row opens; `None` asks the machine for its default.
+    device: Option<String>,
 }
 
 /// The open theme picker (issue #37): the row the cursor is on, and the
