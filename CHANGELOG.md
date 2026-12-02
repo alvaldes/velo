@@ -1,6 +1,10 @@
 # Changelog
 
 Every release of velo, newest first, generated from its Conventional Commits.
+## [1.6.1] - 2026-12-02
+
+### Fixes
+- **youtube:** A tool that is being written is waited for, not refused
 ## [1.6.0] - 2026-12-02
 
 ### Features
