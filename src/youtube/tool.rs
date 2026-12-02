@@ -13,7 +13,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::io::Read;
+use std::io::{Error, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -24,6 +24,15 @@ use std::time::{Duration, Instant};
 /// deadline is not noticeably longer than the bound it names, long enough that
 /// a waiting parent costs nothing.
 const POLL: Duration = Duration::from_millis(10);
+
+/// How a program that is being written is treated: `execve` answers
+/// [`ErrorKind::ExecutableFileBusy`] — an install or an update replacing the
+/// tool under the call — and the same call a moment later starts. That refusal
+/// alone is retried, a bounded handful of attempts a few milliseconds apart: a
+/// write being handed over, not a program that will never start, which the
+/// caller must still hear about inside its deadline.
+const BUSY_RETRIES: u32 = 6;
+const BUSY_PAUSE: Duration = Duration::from_millis(25);
 
 /// How long a search may take: ten entries off the search page, no extraction.
 pub const SEARCH: Deadline = Deadline::new(Duration::from_secs(20));
@@ -167,16 +176,7 @@ pub fn run(program: &Path, args: &[OsString], deadline: Deadline) -> Result<Stri
         .stderr(Stdio::piped());
     own_group(&mut command);
 
-    let mut child = command.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            ToolError::NotInstalled(program.to_path_buf())
-        } else {
-            ToolError::Unusable {
-                program: name.clone(),
-                message: error.to_string(),
-            }
-        }
-    })?;
+    let mut child = spawn_command(&mut command, program, deadline)?;
 
     // Both pipes are drained from the start: a child whose output outgrows the
     // pipe buffer blocks forever otherwise, and that hang would be ours.
@@ -250,7 +250,10 @@ pub fn run(program: &Path, args: &[OsString], deadline: Deadline) -> Result<Stri
 ///
 /// A child that cannot start is [`ToolError::NotInstalled`] — the sentence
 /// names whichever tool is missing; a spawn failure is
-/// [`ToolError::Unusable`], as in [`run`].
+/// [`ToolError::Unusable`], as in [`run`]. A program that is being written at
+/// that moment — an install or an update swapping the tool out from under the
+/// call — is waited for, briefly and within `deadline`, before it is called
+/// unusable: the refusal belongs to the writer, not to the tool.
 ///
 /// # Panics
 ///
@@ -282,7 +285,7 @@ pub fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     own_group(&mut yt_command);
-    let mut yt = spawn_command(&mut yt_command, yt_dlp)?;
+    let mut yt = spawn_command(&mut yt_command, yt_dlp, deadline)?;
 
     // Stage two: the transcoder. Its stdin is the tool's stdout, and it
     // joins the tool's process group — a grandchild of the tool and the
@@ -299,7 +302,7 @@ pub fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     join_group(&mut ff_command, yt.id());
-    let mut ff = match spawn_command(&mut ff_command, ffmpeg) {
+    let mut ff = match spawn_command(&mut ff_command, ffmpeg, deadline) {
         Ok(ff) => ff,
         Err(error) => {
             end_all(&mut [&mut yt]);
@@ -441,17 +444,46 @@ fn fill_watch(
 /// Spawns a prepared command, mapping the two spawn failures the runner
 /// reports: a program that is not there, and a program that could not be
 /// started.
-fn spawn_command(command: &mut Command, program: &Path) -> Result<Child, ToolError> {
-    command.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            ToolError::NotInstalled(program.to_path_buf())
-        } else {
-            ToolError::Unusable {
-                program: file_name(program),
-                message: error.to_string(),
-            }
+///
+/// A program that is **being written** — an install or an update replacing the
+/// tool under the call — is not one of them: `execve` answers
+/// [`ErrorKind::ExecutableFileBusy`], and the same command starts a moment
+/// later. That refusal alone is retried, a bounded
+/// handful of attempts inside `deadline`; kept, the command's own standard
+/// input, output and share of the process group survive a failed spawn, so a
+/// retry is the same call and not a second, differently wired one. Once the
+/// attempts are spent the program is [`ToolError::Unusable`] all the same: a
+/// user is told about a tool that could not start, never about the moment it
+/// was chosen.
+fn spawn_command(
+    command: &mut Command,
+    program: &Path,
+    deadline: Deadline,
+) -> Result<Child, ToolError> {
+    let until = Instant::now() + deadline.after();
+    let mut retries = 0;
+    loop {
+        let error = match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) => error,
+        };
+        if !is_busy(&error) || retries == BUSY_RETRIES || Instant::now() + BUSY_PAUSE > until {
+            return Err(match error.kind() {
+                ErrorKind::NotFound => ToolError::NotInstalled(program.to_path_buf()),
+                _ => ToolError::Unusable {
+                    program: file_name(program),
+                    message: error.to_string(),
+                },
+            });
         }
-    })
+        retries += 1;
+        thread::sleep(BUSY_PAUSE);
+    }
+}
+
+/// Whether `error` is the refusal a program that is being written gives.
+fn is_busy(error: &Error) -> bool {
+    error.kind() == ErrorKind::ExecutableFileBusy
 }
 
 /// The verdict once both stages have exited and no byte came back: the

@@ -318,6 +318,80 @@ fn a_downloader_that_dies_before_a_byte_names_its_own_reason() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A program held open for writing, which is what makes `execve` answer
+/// `ETXTBSY` — linux only: the refusal is the kernel's, and macos starts the
+/// same program happily, which is why the case never failed there. The
+/// writer is this test: an install replacing the tool is the same shape.
+#[cfg(target_os = "linux")]
+fn being_written(program: &Path) -> std::fs::File {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(program)
+        .expect("the program is held open for writing")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_that_is_still_being_written_is_retried_before_it_is_refused() {
+    let dir = scratch("spawn-busy");
+    // The bytes are already there; what stops `ffmpeg` from starting is that a
+    // writer still holds it. Released well inside the retries, the chain has to
+    // come up and deliver — the call was never unusable.
+    let yt = fake(&dir, "#!/bin/sh\nprintf 'tool-bytes'\n");
+    let ff = fake_ffmpeg(&dir, "#!/bin/sh\ncat\n");
+
+    let writing = being_written(&ff);
+    let release = std::thread::spawn(move || {
+        // Released between attempts: the first one is refused, a later one
+        // starts. Far enough from both edges that a loaded runner cannot land
+        // the release before the first attempt or after the last.
+        std::thread::sleep(Duration::from_millis(75));
+        drop(writing);
+    });
+
+    let started = Instant::now();
+    let mut running = spawn_chain(&yt, &ff, Deadline::new(Duration::from_secs(5)))
+        .expect("the chain starts once the program is no longer being written");
+    let waited = started.elapsed();
+    let mut all = Vec::new();
+    running.read_to_end(&mut all).expect("the stream reads");
+
+    assert_eq!(
+        all,
+        b"tool-bytes".to_vec(),
+        "the stream is the one the chain delivers, not a shorter one"
+    );
+    assert!(
+        waited >= Duration::from_millis(20),
+        "the share came back after a wait, not straight away: {waited:?}"
+    );
+    release.join().expect("the writer finishes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_that_is_never_released_is_refused_with_its_own_name() {
+    let dir = scratch("spawn-busy-forever");
+    // Held for the whole call: the retries are a handful, not a wait without
+    // end, and what a user reads still names the tool that would not start.
+    let yt = fake(&dir, "#!/bin/sh\nprintf 'tool-bytes'\n");
+    let ff = fake_ffmpeg(&dir, "#!/bin/sh\ncat\n");
+    let _writing = being_written(&ff);
+
+    match spawn_chain(&yt, &ff, Deadline::new(Duration::from_secs(1))) {
+        Err(ToolError::Unusable { program, message }) => {
+            assert_eq!(program, "ffmpeg", "the stage that would not start is named");
+            assert!(
+                message.contains("Text file busy"),
+                "the operating system's own words are the reason: {message}"
+            );
+        }
+        other => panic!("expected the transcoder to be refused, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_transcoder_that_dies_before_a_byte_names_its_own_reason() {
     let dir = scratch("spawn-ff-failed");

@@ -480,3 +480,30 @@ silence. A live broadcast still refuses, with its own sentence. What is left:
 the pipe is bounded at handover only, so a stream that stalls mid-play has no
 per-read bound; and no test drives a removal below the playing entry under
 repeat-all wrap.
+
+**L14 — a tool that is being written is waited for, never refused.** Twice
+over consecutive releases the ubuntu job went red on a release commit while the
+same commit's tag run passed, and both times the sentence was
+`Unusable { program: "ffmpeg" | "yt-dlp", message: "Text file busy (os error 26)" }`
+(`a_downloader_that_dies_before_a_byte_names_its_own_reason`, run 46785873321;
+`a_failure_names_its_own_reason_and_not_a_wall_of_detail`, run 43815909957).
+Neither the tools nor the release was wrong: `execve` answers `ETXTBSY` while
+the program is open for writing — an install or an update replacing the tool
+under the call, or a thread that forked while another wrote the fake script in
+the tests — and the same call starts a moment later. macOS never failed because
+its kernel does not refuse that exec at all (measured there: a script held open
+for writing runs), which is why the flake only ever reached `ubuntu-latest`.
+`spawn_command` now retries that refusal alone — the named
+`ErrorKind::ExecutableFileBusy`, six attempts 25 ms apart, never past the
+caller's deadline — and every other spawn failure keeps the sentence it had,
+`NotInstalled` for a program that is not there and `Unusable` for one that
+could not start. A failed spawn leaves the prepared command untouched, so the
+retry is the same command: the downloader's own pipe and the shared process
+group survive it (measured on a script that was not executable yet: the retried
+transcoder read the downloader's bytes through the same `Stdio`). Two
+linux-gated tests pin the rule — a program released inside the window must
+cost the call a wait and still deliver its stream, and one held for the whole
+call must still be refused by name with the operating system's own words. The cost is bounded and paid
+only on the failure path: at most 150 ms of waiting, inside `RESOLVE`'s thirty
+seconds. What is left: nothing watches for the same refusal from the decoder
+side, where a stream already handed over cannot be retried anyway.
