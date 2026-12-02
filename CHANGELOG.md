@@ -1,6 +1,14 @@
 # Changelog
 
 Every release of velo, newest first, generated from its Conventional Commits.
+## [1.6.0] - 2026-12-02
+
+### Features
+- **audio:** A device that will not open falls back to the system default
+- **ui:** The output picker offers the system default as its first row
+
+### Documentation
+- **audio:** The default row and the fallback, in the README and the site
 ## [1.5.0] - 2026-11-28
 
 ### Features
