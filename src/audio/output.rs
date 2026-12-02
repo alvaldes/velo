@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use rtrb::{Producer, RingBuffer};
+use rtrb::{Consumer, Producer, RingBuffer};
 
 use super::replay_gain::Gain;
 use super::resample::{ChannelMap, RateConverter};
@@ -989,8 +989,37 @@ impl Player {
             Screen::Interface => DeviceErrors::Status(Arc::clone(&notices)),
             Screen::Headless => DeviceErrors::Stderr,
         };
-        let (device_handle, config, spec, opened_bit_perfect, device_name) =
-            open_output(device, track_spec, bit_perfect, &notices)?;
+        // The stream is built here, before a single sample exists, but not
+        // started: the producer starts it once the ring holds the preroll, so
+        // the first callback never finds the ring empty. The same rule —
+        // build paused, start after the preroll — governs every bit-perfect
+        // reopen (T17), which the producer performs itself. The wires live
+        // from before the open, because building the stream is the open.
+        let wires = CallbackWires {
+            playing: Arc::new(AtomicBool::new(true)),
+            producing: Arc::new(AtomicBool::new(true)),
+            played: Arc::new(AtomicUsize::new(0)),
+            underruns: Arc::new(AtomicUsize::new(0)),
+            volume: Arc::new(AtomicU8::new(100)),
+            fade: Arc::new(CrossfadeCell::default()),
+            started: Arc::new(AtomicBool::new(false)),
+        };
+        let OpenStream {
+            device: device_handle,
+            spec,
+            bit_perfect: opened_bit_perfect,
+            name: device_name,
+            ring,
+            tap: tap_reader,
+            stream,
+        } = open_output_stream(
+            device,
+            track_spec,
+            bit_perfect,
+            &notices,
+            &wires,
+            errors.clone(),
+        )?;
         // Bit-perfect survives only when the device took the track's rate; a
         // fallback is the converted path, announced once (T17).
         let bit_perfect = bit_perfect && opened_bit_perfect;
@@ -1008,8 +1037,6 @@ impl Player {
         // times channels — so the clock's offset has to be scaled the same way
         // or a stereo seek reports half the position it landed on.
         let clock_offset_samples = offset_samples(offset, spec);
-
-        let (ring, consumer) = RingBuffer::<f32>::new(spec.interleaved_rate() * RING_SECONDS);
 
         let stop = Arc::new(AtomicBool::new(false));
         let delivered = Arc::new(AtomicUsize::new(0));
@@ -1033,32 +1060,6 @@ impl Player {
         let failures = Arc::new(Mutex::new(VecDeque::new()));
         let repeat = Arc::new(RepeatCell::new(repeat));
         let mono = Arc::new(MonoCell::new(mono));
-        let wires = CallbackWires {
-            playing: Arc::new(AtomicBool::new(true)),
-            producing: Arc::new(AtomicBool::new(true)),
-            played: Arc::new(AtomicUsize::new(0)),
-            underruns: Arc::new(AtomicUsize::new(0)),
-            volume: Arc::new(AtomicU8::new(100)),
-            fade: Arc::new(CrossfadeCell::default()),
-            started: Arc::new(AtomicBool::new(false)),
-        };
-
-        // The stream is built here, before a single sample exists, but not
-        // started: the producer starts it once the ring holds the preroll, so
-        // the first callback never finds the ring empty. The same rule —
-        // build paused, start after the preroll — governs every bit-perfect
-        // reopen (T17), which the producer performs itself.
-        let (tap, tap_reader) = RingBuffer::<f32>::new(
-            usize::try_from(spec.sample_rate).unwrap_or(48_000) / TAP_DIVISOR,
-        );
-        let stream = build_stream(
-            &device_handle,
-            config,
-            consumer,
-            tap,
-            &wires,
-            errors.clone(),
-        )?;
         let cell = Arc::new(StreamCell {
             stream: Mutex::new(Some(stream)),
             spec: Mutex::new(spec),
@@ -3697,20 +3698,91 @@ fn open_target<'a>(
     }
 }
 
-/// Opens the named output device at `track`'s own format when it accepts it,
-/// otherwise at the device default, and the stream config to match. Under
-/// bit-perfect (T17), the device is opened at the track's own sample rate —
-/// and the boolean says whether that worked; when it did not, the caller
-/// falls back to the converted path and announces it. The string is the
-/// opened device's own name, what [`Player::device_name`] answers (issue
-/// #44, S1). A configured name that is not among the machine's outputs is
-/// announced once and the default opens instead (issue #44, S3).
-fn open_output(
+/// Which device answers when the requested one refuses the open (device-default
+/// S3): the system default, unless there is none or it is the device that just
+/// failed. One retry, never a retry of the same device, never a loop.
+fn fallback_target<'a>(requested: Option<&str>, list: &'a DeviceList) -> Option<&'a str> {
+    let requested = requested?;
+    let default = list.default.as_deref()?;
+    (default != requested).then_some(default)
+}
+
+/// The notice a fallback open says once (S3): which device failed, that the
+/// default answered, and the device's own reason without the type's prefix —
+/// the notice already names the device, so it must not say "audio device"
+/// twice.
+fn open_fallback_notice(name: &str, error: &AudioError) -> String {
+    let reason = match error {
+        AudioError::Device(message)
+        | AudioError::Unsupported(message)
+        | AudioError::Source(message) => message.clone(),
+        other => other.to_string(),
+    };
+    format!("audio device \"{name}\" could not be opened — using the default output: {reason}")
+}
+
+/// What a successful open hands the player (S3): the device a mid-sequence
+/// reopen builds on, the spec the device took, whether bit-perfect survived,
+/// the device's own name, and the stream with the ring its callback drains.
+struct OpenStream {
+    device: cpal::Device,
+    spec: TrackSpec,
+    bit_perfect: bool,
+    name: String,
+    ring: Producer<f32>,
+    tap: Consumer<f32>,
+    stream: cpal::Stream,
+}
+
+/// Opens the device a launch or a switch asked for, and the stream on it (S3):
+/// a device that refuses the open — present but with no config it can take, or
+/// a stream it will not build — is retried once on the system default and the
+/// fallback is announced through `notices`. The absent case was already
+/// answered by [`open_target`]; when there is no default, or the failing
+/// device is the default, the error stands as it came, and the caller keeps
+/// what was playing (device-default S4).
+fn open_output_stream(
     requested: Option<&str>,
     track: TrackSpec,
     bit_perfect: bool,
     notices: &Mutex<VecDeque<String>>,
-) -> Result<(cpal::Device, cpal::StreamConfig, TrackSpec, bool, String), AudioError> {
+    wires: &CallbackWires,
+    errors: DeviceErrors,
+) -> Result<OpenStream, AudioError> {
+    match open_output_once(
+        requested,
+        track,
+        bit_perfect,
+        notices,
+        wires,
+        errors.clone(),
+    ) {
+        Ok(open) => Ok(open),
+        Err(error) => {
+            let list = output_devices();
+            let Some(default) = fallback_target(requested, &list).map(str::to_owned) else {
+                return Err(error);
+            };
+            if let Some(name) = requested {
+                push_notice(notices, open_fallback_notice(name, &error));
+            }
+            open_output_once(Some(&default), track, bit_perfect, notices, wires, errors)
+        }
+    }
+}
+
+/// One attempt at the open: resolve the name, open the device, take the spec
+/// it accepted, and build the stream on it. Every failure a device can answer
+/// with leaves through this one `Result`, which is what lets the retry above
+/// be a single branch.
+fn open_output_once(
+    requested: Option<&str>,
+    track: TrackSpec,
+    bit_perfect: bool,
+    notices: &Mutex<VecDeque<String>>,
+    wires: &CallbackWires,
+    errors: DeviceErrors,
+) -> Result<OpenStream, AudioError> {
     let host = cpal::default_host();
     let list = output_devices_on(&host);
     let (name, fallback) = open_target(requested, &list)?;
@@ -3733,7 +3805,22 @@ fn open_output(
         buffer_size: cpal::BufferSize::Default,
     };
     let opened = device_name(&device);
-    Ok((device, config, spec, exact, opened))
+    // The two seconds in flight and the spectrum tap hang off the spec the
+    // device actually took, never off the track's: a converted stream is
+    // sized by what plays.
+    let (ring, consumer) = RingBuffer::<f32>::new(spec.interleaved_rate() * RING_SECONDS);
+    let (tap, tap_reader) =
+        RingBuffer::<f32>::new(usize::try_from(spec.sample_rate).unwrap_or(48_000) / TAP_DIVISOR);
+    let stream = build_stream(&device, config, consumer, tap, wires, errors)?;
+    Ok(OpenStream {
+        device,
+        spec,
+        bit_perfect: exact,
+        name: opened,
+        ring,
+        tap: tap_reader,
+        stream,
+    })
 }
 
 /// The device whose name is `name`, the first match; the list it was chosen
@@ -3871,8 +3958,8 @@ const fn elapsed_samples(
 #[cfg(test)]
 mod tests {
     use super::{
-        DeviceErrors, DeviceList, Retry, device_error_notice, elapsed_samples, open_target,
-        take_oldest,
+        AudioError, DeviceErrors, DeviceList, Retry, device_error_notice, elapsed_samples,
+        fallback_target, open_fallback_notice, open_target, take_oldest,
     };
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
@@ -3930,6 +4017,52 @@ mod tests {
                 .to_string(),
             "audio device: no audio output device",
             "the error type's own prefix, exactly as the status line prints it"
+        );
+    }
+
+    #[test]
+    fn a_device_that_refuses_the_open_falls_back_to_the_default_once() {
+        let list = two_devices();
+        assert_eq!(
+            fallback_target(Some("USB DAC"), &list),
+            Some("Speakers"),
+            "a present device that will not open is retried on the system default"
+        );
+        assert_eq!(
+            fallback_target(Some("Speakers"), &list),
+            None,
+            "the default that just failed is never retried on itself — no loop"
+        );
+        assert_eq!(
+            fallback_target(None, &list),
+            None,
+            "nothing was asked for, so nothing failed to fall back from"
+        );
+        let no_default = DeviceList {
+            names: vec!["Speakers".to_owned()],
+            default: None,
+        };
+        assert_eq!(
+            fallback_target(Some("USB DAC"), &no_default),
+            None,
+            "a machine with no default has nothing to fall back to"
+        );
+    }
+
+    #[test]
+    fn the_fallback_notice_names_the_device_the_default_and_the_reason() {
+        assert_eq!(
+            open_fallback_notice(
+                "USB DAC",
+                &AudioError::Device("no supported output configuration".to_owned())
+            ),
+            "audio device \"USB DAC\" could not be opened — using the default output: \
+             no supported output configuration",
+            "the reason stands without the type's own prefix: the notice names the device already"
+        );
+        assert_eq!(
+            open_fallback_notice("USB DAC", &AudioError::Unsupported("only 8 kHz".to_owned())),
+            "audio device \"USB DAC\" could not be opened — using the default output: only 8 kHz"
         );
     }
 
