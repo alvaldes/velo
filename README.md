@@ -250,7 +250,7 @@ key, leaving your comments and ordering alone. The ones worth knowing:
 | `[ui] visualizer` | `bars`, `bars-outline`, `wave`, `scatter`, `flame`, `matrix`, `scope`, `mirror` or `none` | `bars` |
 | `[ui] cover_art` | Draw the cover art pane | `true` |
 | `[ui] low_power` | A quarter of the redraw rate and no spectrum; `P` toggles it | `false` |
-| `[audio] device` | The output device by name; `d` picks it | system default |
+| `[audio] device` | The output device by name; `d` picks it — its first row follows the system default | system default |
 | `[update] check` | `daily`, `weekly` or `never` | `daily` |
 
 An unknown key is an error that names the key; a bad value names the file and
